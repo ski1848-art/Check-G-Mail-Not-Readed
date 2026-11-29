@@ -13,6 +13,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getDb } from "@/lib/firebase-admin";
 import { FLASK_SERVICE_URL } from "@/lib/constants";
+import { backendHeaders } from "@/lib/backend";
 
 export async function POST(
   req: NextRequest,
@@ -36,9 +37,7 @@ export async function POST(
     // 2. Flask 백엔드로 알림 전송 요청
     const response = await fetch(`${FLASK_SERVICE_URL}/trigger-notification`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: backendHeaders(),
       body: JSON.stringify({
         email_id: email_id,
         target_ids: eventData?.slack_targets || []

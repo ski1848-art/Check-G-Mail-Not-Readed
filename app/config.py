@@ -50,6 +50,12 @@ class Config:
     TOKEN_WATCHER_KEY: str = os.environ.get("TOKEN_WATCHER_KEY", "")
     # 내부 API 인증 키 (Cloud Run 공개 시 /run-batch 등 보호)
     INTERNAL_API_KEY: str = os.environ.get("INTERNAL_API_KEY", "")
+    # 내부 기능을 부를 수 있는 구글 서비스 계정(쉼표 구분) — Cloud Scheduler OIDC 토큰 검증용
+    INTERNAL_INVOKER_EMAILS: list = [e.strip() for e in os.environ.get("INTERNAL_INVOKER_EMAILS", "").split(",") if e.strip()]
+    # 구글 ID 토큰의 대상(aud) 검증값. 비우면 대상 검사는 생략하고 계정 목록만 확인
+    INTERNAL_OIDC_AUDIENCE: str = os.environ.get("INTERNAL_OIDC_AUDIENCE", "")
+    # Cloud Run에서 키·계정이 모두 비어 있을 때 내부 기능을 열어 둘지(기본: 닫음). 비상용 스위치.
+    INTERNAL_AUTH_ALLOW_OPEN: bool = os.environ.get("INTERNAL_AUTH_ALLOW_OPEN", "false").lower() == "true"
     
     # Firestore / Routing
     ROUTING_SOURCE: str = os.environ.get("ROUTING_SOURCE", "firestore") # firestore | json
@@ -64,6 +70,15 @@ class Config:
     
     # Defaults
     SCORE_THRESHOLD_NOTIFY = 0.50
+
+    # ── LLM 단가 (100만 토큰당 USD) — Claude Haiku 4.5 공식 단가. 관리자 화면과 같은 환경변수 이름 ──
+    LLM_PRICE_INPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_INPUT_PER_1M", "1.00"))
+    LLM_PRICE_OUTPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_OUTPUT_PER_1M", "5.00"))
+    LLM_PRICE_CACHE_WRITE_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_WRITE_PER_1M", "1.25"))
+    LLM_PRICE_CACHE_READ_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_READ_PER_1M", "0.10"))
+
+    # AI 판단이 연속 실패한 메일을 '안전을 위해 알림'으로 넘기기까지의 시도 횟수
+    AI_FAILURE_MAX_RETRIES: int = int(os.environ.get("AI_FAILURE_MAX_RETRIES", "3"))
 
     # ── AI 비용 절감 / 재발 방지 설정 ───────────────────────────────
     # 요약(summary) 생성 시 LLM에 전달할 본문 최대 글자 수.

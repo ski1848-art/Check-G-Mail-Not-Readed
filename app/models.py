@@ -51,6 +51,9 @@ class AnalysisResult(BaseModel):
     # 이 분류에 사용된 LLM 토큰 사용량(비용 추적용). 병렬 처리 시 공유 상태 대신
     # 결과 객체에 담아 스레드 안전하게 전달한다. 직렬화에서는 제외.
     llm_usage: Optional[dict] = Field(default=None, exclude=True)
+    # AI 호출/응답 해석이 실패해 만든 '임시' 결과인지 표시. True면 임계값을 적용하지 않고
+    # 저장하지 않아 다음 배치에서 다시 판단한다(2026-11-29 점검 ②).
+    ai_failed: bool = Field(default=False, exclude=True)
 
 class NotificationTarget(BaseModel):
     """

@@ -42,7 +42,23 @@ _PRODUCTION_CREDENTIAL_KEYS = (
     "TOKEN_WATCHER_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "INTERNAL_API_KEY",
+    # 2026-11-29 점검 수정분 — 개발 PC 환경값이 시험 결과를 바꾸지 않도록 고정
+    "INTERNAL_INVOKER_EMAILS",
+    "INTERNAL_OIDC_AUDIENCE",
+    "INTERNAL_AUTH_ALLOW_OPEN",
+    "K_SERVICE",
 )
 
 for _key in _PRODUCTION_CREDENTIAL_KEYS:
     os.environ[_key] = ""
+
+# 숫자 설정은 빈 값이면 변환 오류가 나므로 '없음'으로 지워 코드 기본값(공식 단가 등)을 쓰게 한다.
+# (app.config의 load_dotenv는 루트 .env만 읽고, 워크트리/CI에는 .env가 없다)
+for _key in (
+    "LLM_PRICE_INPUT_PER_1M",
+    "LLM_PRICE_OUTPUT_PER_1M",
+    "LLM_PRICE_CACHE_WRITE_PER_1M",
+    "LLM_PRICE_CACHE_READ_PER_1M",
+    "AI_FAILURE_MAX_RETRIES",
+):
+    os.environ.pop(_key, None)

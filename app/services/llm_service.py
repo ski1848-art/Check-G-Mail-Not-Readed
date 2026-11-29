@@ -55,7 +55,12 @@ class LLMService:
         if not (Config.AWS_ACCESS_KEY_ID and Config.AWS_SECRET_ACCESS_KEY):
             return None
         try:
-            return AnthropicBedrock(aws_access_key=Config.AWS_ACCESS_KEY_ID, aws_secret_key=Config.AWS_SECRET_ACCESS_KEY, aws_region=Config.AWS_REGION)
+            # 제한시간 명시: 기본값(읽기 600초 × 재시도 2회)이면 응답 없는 장애 때 배치 전체가 Cloud Run 한도(540초)까지
+            # 매달리고 '실패'로 세지지도 않는다(2026-11-29 성능 교차 검토). 30초·재시도 1회면 실패가 제때 돌아온다.
+            return AnthropicBedrock(
+                aws_access_key=Config.AWS_ACCESS_KEY_ID, aws_secret_key=Config.AWS_SECRET_ACCESS_KEY, aws_region=Config.AWS_REGION,
+                timeout=httpx.Timeout(30.0, connect=5.0), max_retries=1,
+            )
         except Exception:
             return None
 
@@ -149,17 +154,25 @@ class LLMService:
             try:
                 text, usage = self._call_token_watcher(sp, up, max_tokens, use_cache)
                 self._record_tw_success()
-                result = self._parse(text)
-                result.llm_usage = usage
-                return result
             except _TokenWatcherError as e:
                 logger.warning(f"Token Watcher v2 fallback: {e}")
                 self._record_tw_failure()
                 if not e.can_fallback:
-                    return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM)
+                    return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM, ai_failed=True)
             except Exception as e:
                 logger.warning(f"Token Watcher v2 unexpected error: {e}")
                 self._record_tw_failure()
+            else:
+                try:
+                    result = self._parse(text)
+                    result.llm_usage = usage
+                    return result
+                except Exception as e:
+                    # 전송은 정상(서킷 실패로 세지 않음), 모델 출력 형식만 깨짐.
+                    # 같은 질문(temperature 0)을 Bedrock에 또 보내면 이중 과금만 되므로 바로 실패로 돌려주고
+                    # 다음 배치에서 다시 판단한다. 과금된 사용량은 보존해 비용·한도에 집계한다.
+                    logger.warning(f"Token Watcher response unparseable: {e}")
+                    return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM, ai_failed=True, llm_usage=usage)
 
         # 2) Bedrock 직접 호출 (폴백)
         return self._call_bedrock(sp, up, max_tokens, use_cache)
@@ -289,7 +302,7 @@ class LLMService:
     def _call_bedrock(self, sp, up, max_tokens=512, use_cache=True):
         if not self.client:
             logger.error("Bedrock client not initialized")
-            return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="AI 연결 불가", source=AnalysisSource.LLM)
+            return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="AI 연결 불가", source=AnalysisSource.LLM, ai_failed=True)
         try:
             system_block = {"type": "text", "text": sp}
             if use_cache:
@@ -297,12 +310,17 @@ class LLMService:
             response = self.client.messages.create(model=self.model_id, max_tokens=max_tokens, temperature=0.0, system=[system_block], messages=[{"role": "user", "content": [{"type": "text", "text": up}]}])
             content_text = "".join(b.text for b in response.content if b.type == "text").strip()
             usage = self._extract_usage(response)
+        except Exception as e:
+            logger.error(f"Bedrock call failed: {e}")
+            return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM, ai_failed=True)
+        try:
             result = self._parse(content_text)
             result.llm_usage = usage
             return result
         except Exception as e:
-            logger.error(f"Bedrock call failed: {e}")
-            return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM)
+            # 응답은 왔고 과금됐지만 해석 실패 → 사용량은 보존(비용·한도 집계에 포함)
+            logger.error(f"Bedrock response unparseable: {e}")
+            return AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM, ai_failed=True, llm_usage=usage)
 
     # ─── 공통 파서 ────────────────────────────────────────────
 
@@ -310,6 +328,9 @@ class LLMService:
         s=ct.find('{'); e=ct.rfind('}')
         if s!=-1 and e!=-1: ct=ct[s:e+1]
         p=json.loads(ct)
+        # 필수 항목이 빠진 응답은 '정상 무시'가 아니라 실패로 본다(2026-11-29 교차 검토 반영)
+        if not isinstance(p, dict) or "category" not in p or "score" not in p:
+            raise ValueError("incomplete AI response (category/score missing)")
         cat=ImportanceCategory.NOTIFY if p.get("category","silent").lower() in ["critical","important","normal","notify"] else ImportanceCategory.SILENT
         summary = p.get("summary")
         if summary is not None:

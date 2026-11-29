@@ -153,17 +153,21 @@ export default function EditUserPage() {
     }
   };
 
-  const unblockSender = async (sender: string) => {
-    if (!confirm(`${sender} 발신자의 알림 차단을 해제하시겠습니까?`)) return;
-    
+  const unblockPreference = async (pref: Preference) => {
+    const label = pref.subject_pattern ? `${pref.sender} (유형: ${pref.subject_pattern})` : pref.sender;
+    if (!confirm(`${label} 알림 차단을 해제하시겠습니까?`)) return;
+
     try {
-      const res = await fetch(`/api/routing-rules/${slackUserId}/preferences?sender=${encodeURIComponent(sender)}`, {
+      const res = await fetch(`/api/routing-rules/${slackUserId}/preferences?id=${encodeURIComponent(pref.id)}`, {
         method: "DELETE"
       });
       if (res.ok) {
-        setPreferences(preferences.filter(p => p.sender !== sender));
+        // 해제한 그 항목만 목록에서 뺀다 (같은 발신자의 다른 유형 차단은 그대로 남음)
+        setPreferences(prev => prev.filter(p => p.id !== pref.id));
+        toast("차단을 해제했습니다", "success");
       } else {
-        toast("해제 실패", "error");
+        const body = await res.json().catch(() => ({}));
+        toast(body.error || "해제 실패", "error");
       }
     } catch (err) {
       toast("오류 발생", "error");
@@ -364,7 +368,7 @@ export default function EditUserPage() {
                       <p className="text-[10px] text-gray-400">차단일: {new Date(pref.created_at).toLocaleDateString()}</p>
                     </div>
                     <button
-                      onClick={() => unblockSender(pref.sender)}
+                      onClick={() => unblockPreference(pref)}
                       className="text-xs font-semibold text-blue-600 hover:text-blue-800 px-2 py-1"
                     >
                       해제

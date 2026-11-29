@@ -10,6 +10,7 @@ Firestore 장애 시에도 메인 알림 파이프라인은 계속 동작해야 
 모든 Firestore 작업은 try/except로 감싸고 warning 로그만 남김.
 """
 
+import hashlib
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, Tuple, List
 from app.config import Config
@@ -69,6 +70,26 @@ def _get_firestore_client():
 # Collection Names
 # =============================================
 COLLECTION_EMAIL_EVENTS = "email_events"
+
+
+def email_event_doc_id(email_id: str) -> str:
+    """메일 고유번호(Message-ID)를 email_events 문서 이름으로 쓸 수 있게 바꾼다.
+
+    Firestore 문서 이름에는 '/'를 쓸 수 없고('.', '..', '__…__', 1500바이트 초과도 불가),
+    빗금이 홀수 개면 예외가 나서 해당 메일이 매 배치 '처리 보류'로 영구 누락됐다(2026-11-29 점검 ④).
+    - 쓸 수 있는 번호는 그대로 둔다 → 기존 기록·관리자 화면 링크와 호환.
+    - 못 쓰는 번호만 'mid_' + SHA-256 앞 40자로 바꾼다. 결과 자체는 다시 넣어도 그대로다.
+    """
+    eid = email_id or ""
+    if (
+        eid
+        and "/" not in eid
+        and eid not in (".", "..")
+        and not (eid.startswith("__") and eid.endswith("__"))
+        and len(eid.encode("utf-8")) <= 1500
+    ):
+        return eid
+    return "mid_" + hashlib.sha256(eid.encode("utf-8")).hexdigest()[:40]
 COLLECTION_ENGAGEMENT_EVENTS = "engagement_events"
 COLLECTION_PRIORS_ORG = "priors_org"
 COLLECTION_PRIORS_USER = "priors_user"
@@ -341,7 +362,7 @@ def save_email_event_snapshot(
         return False
     
     try:
-        doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_id)
+        doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id))
         doc_data = {
             "email_id": email_id,
             "thread_id": thread_id,
@@ -377,6 +398,32 @@ def save_email_event_snapshot(
         return False
 
 
+COLLECTION_AI_FAILURE_RETRIES = "ai_failure_retries"
+
+
+def increment_ai_failure_count(email_id: str) -> Optional[int]:
+    """AI 판단 실패 횟수를 Firestore에 1 올리고 누적값을 돌려준다(실패 시에만 호출).
+    Firestore를 못 쓰면 None (호출자는 메모리 횟수만 사용)."""
+    db = _get_firestore_client()
+    if db is None:
+        return None
+    try:
+        from google.cloud import firestore
+        now = datetime.utcnow()
+        ref = db.collection(COLLECTION_AI_FAILURE_RETRIES).document(email_event_doc_id(email_id))
+        ref.set({
+            "email_id": email_id,
+            "count": firestore.Increment(1),
+            "updated_at": now,
+            "expire_at": now + timedelta(days=2),  # TTL 정책 지정 시 자동 삭제(Timestamp 타입)
+        }, merge=True)
+        snap = ref.get()
+        return int((snap.to_dict() or {}).get("count", 0)) or None
+    except Exception as e:
+        logger.warning(f"increment_ai_failure_count failed for {email_id[:30]}: {e}")
+        return None
+
+
 def get_email_event(email_id: str) -> Optional[Dict[str, Any]]:
     """
     저장된 메일 이벤트 스냅샷 조회.
@@ -386,7 +433,7 @@ def get_email_event(email_id: str) -> Optional[Dict[str, Any]]:
         return None
     
     try:
-        doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_id)
+        doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id))
         doc = doc_ref.get()
         if doc.exists:
             return doc.to_dict()

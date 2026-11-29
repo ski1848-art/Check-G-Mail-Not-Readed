@@ -66,6 +66,7 @@ gcloud run deploy ${SERVICE_NAME} \
     --set-env-vars ALLOWED_EMAIL_DOMAIN="${ALLOWED_EMAIL_DOMAIN:-hotseller.co.kr}" \
     --set-env-vars ADMIN_EMAILS="${ADMIN_EMAILS:-ski1848@hotseller.co.kr}" \
     --set-env-vars FLASK_SERVICE_URL="${BACKEND_URL}" \
+    --set-env-vars INTERNAL_API_KEY="${INTERNAL_API_KEY}" \
     --set-env-vars GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64="${GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64}"
 
 # 배포된 URL 확인

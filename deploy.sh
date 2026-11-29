@@ -103,6 +103,8 @@ gcloud run deploy ${SERVICE_NAME} \
     --set-env-vars TOKEN_WATCHER_URL="${TOKEN_WATCHER_URL}" \
     --set-env-vars TOKEN_WATCHER_KEY="${TOKEN_WATCHER_KEY}" \
     --set-env-vars INTERNAL_API_KEY="${INTERNAL_API_KEY}" \
+    --set-env-vars INTERNAL_INVOKER_EMAILS="${INTERNAL_INVOKER_EMAILS}" \
+    --set-env-vars INTERNAL_OIDC_AUDIENCE="${INTERNAL_OIDC_AUDIENCE}" \
     --set-secrets GOOGLE_APPLICATION_CREDENTIALS=gmail-notifier-sa-key:latest \
     --service-account="gmail-notifier-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 
@@ -153,11 +155,13 @@ echo "     --location=${REGION} \\"
 echo "     --schedule='*/5 * * * *' \\"
 echo "     --uri=${SERVICE_URL}/run-batch \\"
 echo "     --http-method=POST \\"
-echo "     --oidc-service-account-email=<YOUR_SA_EMAIL>"
+echo "     --oidc-service-account-email=<YOUR_SA_EMAIL> \\"
+echo "     --oidc-token-audience=${SERVICE_URL}"
+echo "   (같은 SA 이메일을 INTERNAL_INVOKER_EMAILS, 같은 주소를 INTERNAL_OIDC_AUDIENCE 에 설정)"
 echo ""
 echo "3. Test the endpoint:"
 echo "   curl -X POST ${SERVICE_URL}/run-batch \\"
-echo "     -H \"Authorization: Bearer \$(gcloud auth print-identity-token)\""
+echo "     -H \"X-Internal-Key: \$INTERNAL_API_KEY\""
 echo "========================================="
 
 

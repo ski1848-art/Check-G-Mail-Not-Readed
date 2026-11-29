@@ -13,6 +13,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getDb } from "@/lib/firebase-admin";
 import { FLASK_SERVICE_URL } from "@/lib/constants";
+import { backendHeaders } from "@/lib/backend";
 
 export async function POST(
   req: NextRequest,
@@ -35,9 +36,7 @@ export async function POST(
     // Flask 백엔드로 차단 및 학습 요청
     const response = await fetch(`${FLASK_SERVICE_URL}/block-notification`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: backendHeaders(),
       body: JSON.stringify({
         email_id: email_id
       }),

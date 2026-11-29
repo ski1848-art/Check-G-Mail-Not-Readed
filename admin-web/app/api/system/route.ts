@@ -16,6 +16,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getDb } from "@/lib/firebase-admin";
 import { SYSTEM_CONTROL_COLLECTION, SYSTEM_CONTROL_DOC, DAILY_USAGE_COLLECTION, BACKEND_URL } from "@/lib/constants";
+import { backendHeaders } from "@/lib/backend";
 
 /**
  * GET /api/system - 시스템 상태 조회
@@ -123,10 +124,20 @@ export async function POST(req: NextRequest) {
         try {
           const response = await fetch(`${BACKEND_URL}/run-batch`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: backendHeaders(),
           });
-          const result = await response.json();
-          
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            // 인증 실패(401) 등을 "0건 처리 완료"로 잘못 보이지 않게 실패로 돌려준다
+            console.error(`[SYSTEM] Manual batch failed (${response.status}) by ${userEmail}:`, result);
+            return NextResponse.json({
+              success: false,
+              message: response.status === 401
+                ? "배치 실행 실패: 백엔드 인증 키가 맞지 않습니다(INTERNAL_API_KEY 확인)."
+                : `배치 실행 실패 (백엔드 응답 ${response.status})`,
+            }, { status: 502 });
+          }
+
           console.log(`[SYSTEM] Manual batch triggered by ${userEmail}. Result:`, result);
           return NextResponse.json({ 
             success: true, 

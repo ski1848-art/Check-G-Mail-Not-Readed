@@ -17,6 +17,7 @@ main.py - Flask 애플리케이션 엔트리포인트
      d. Slack 알림 전송
      e. Firestore에 스냅샷 저장 + 일일 사용량 업데이트
 """
+import os
 import sys
 import json
 import argparse
@@ -48,8 +49,6 @@ app = Flask(__name__)
 # Slack 인터랙션 및 관리자 API에 CORS 허용
 CORS(app, resources={
     r"/slack/*": {"origins": "*"},
-    r"/trigger-notification": {"origins": "*"},
-    r"/block-notification": {"origins": "*"}
 })
 
 # ── 서비스 인스턴스 ──────────────────────────────────
@@ -58,6 +57,9 @@ gmail_service = None                 # Gmail API 클라이언트 (lazy init)
 classifier = Classifier()           # 이메일 중요도 분류기 (규칙 + AI)
 router = Router()                   # 이메일 → Slack 대상 라우팅
 slack_service = SlackService()       # Slack Bot 메시지 전송
+
+from app.utils.ai_retry import AiFailureTracker
+ai_failure_tracker = AiFailureTracker(max_failures=Config.AI_FAILURE_MAX_RETRIES)  # AI 판단 실패 재시도 횟수
 
 # --dry-run 옵션: 실제 Slack 전송 없이 테스트
 parser = argparse.ArgumentParser()
@@ -76,18 +78,29 @@ def get_gmail_service():
     return gmail_service
 
 def _check_internal_auth():
-    """내부 API 엔드포인트 인증 체크.
-    INTERNAL_API_KEY 설정 시 Authorization: Bearer {key} 헤더 필수.
-    미설정 시 스킵 (로컬 개발 환경 호환).
+    """내부 API 엔드포인트 인증 체크 (상세: app/utils/internal_auth.py).
+
+    허용: X-Internal-Key 헤더(관리자 화면) / Bearer 키(기존 방식) /
+          INTERNAL_INVOKER_EMAILS에 등록된 서비스 계정의 구글 ID 토큰(Cloud Scheduler).
+    키와 계정 목록이 둘 다 비어 있으면 Cloud Run에서는 차단(INTERNAL_AUTH_ALLOW_OPEN=true일 때만 열림),
+    로컬 개발에서는 열어 둔다.
     """
-    api_key = Config.INTERNAL_API_KEY
-    if not api_key:
+    from app.utils.internal_auth import check_internal_request
+    ok, why = check_internal_request(
+        request.headers,
+        api_key=Config.INTERNAL_API_KEY,
+        invoker_emails=Config.INTERNAL_INVOKER_EMAILS,
+        audience=Config.INTERNAL_OIDC_AUDIENCE,
+        expected_host=request.host,
+        on_cloud_run=bool(os.environ.get("K_SERVICE")),
+        allow_open=Config.INTERNAL_AUTH_ALLOW_OPEN,
+    )
+    if ok:
+        if why == "not_configured_open":
+            logger.warning(f"Internal auth NOT configured — {request.path} is open (local dev or INTERNAL_AUTH_ALLOW_OPEN=true)")
         return None
-    auth_header = request.headers.get('Authorization', '')
-    if not auth_header.startswith('Bearer ') or auth_header[7:] != api_key:
-        logger.warning(f"Unauthorized internal API call from {request.remote_addr}")
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
-    return None
+    logger.warning(f"Unauthorized internal API call to {request.path} from {request.remote_addr} ({why})")
+    return jsonify({"status": "error", "message": "Unauthorized"}), 401
 
 @app.route('/run-batch', methods=['POST'])
 def run_batch():
@@ -213,7 +226,7 @@ def trigger_notification():
         # Reconstruct Event
         event = GmailEvent(
             timestamp=event_dict.get('timestamp'),
-            message_id=event_dict.get('email_id'),
+            message_id=event_dict.get('email_id') or email_id,
             subject=event_dict.get('subject'),
             sender=event_dict.get('from_email'),
             recipients=[event_dict.get('to_email')],
@@ -248,10 +261,10 @@ def trigger_notification():
                         delete_user_silent_preference(user_id=tid, sender=event.sender, subject=event.subject)
             
             # 2. DB 업데이트 (reason 포함)
-            from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS
+            from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
             db = _get_firestore_client()
             if db:
-                db.collection(COLLECTION_EMAIL_EVENTS).document(email_id).update({
+                db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id)).update({
                     "final_category": "notify",
                     "reason": "관리자가 수동으로 알림 전송 및 학습 처리함",
                     "manually_triggered": True,
@@ -259,7 +272,9 @@ def trigger_notification():
                 })
             
             for target in targets:
-                state_store.mark_processed(email_id, target.target_id, sender=event.sender, subject=event.subject)
+                # 배치가 원래 메일 번호(event.message_id)로 확인하므로 같은 번호로 기록한다.
+                # (관리자 화면은 문서 이름 mid_…를 넘길 수 있음 — 2026-11-29 교차 검토 반영)
+                state_store.mark_processed(event.message_id, target.target_id, sender=event.sender, subject=event.subject)
             return jsonify({"status": "success"}), 200
         return jsonify({"status": "error", "message": "Slack send failed"}), 500
     except Exception as e:
@@ -292,11 +307,11 @@ def block_notification():
                     save_user_silent_preference(user_id=tid, sender=sender, subject=subject)
         
         # 2. DB 업데이트 (reason 포함)
-        from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS
+        from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
         db = _get_firestore_client()
         if db:
             type_pattern = extract_email_type_pattern(subject)
-            db.collection(COLLECTION_EMAIL_EVENTS).document(email_id).update({
+            db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id)).update({
                 "final_category": "silent",
                 "reason": f"관리자가 수동으로 차단 처리함 (발신자: {sender}, 유형: {type_pattern})",
                 "manually_blocked": True,
@@ -307,6 +322,27 @@ def block_notification():
     except Exception as e:
         logger.error(f"Manual block failed: {e}", exc_info=True)
         return jsonify({"status": "error", "message": str(e)}), 500
+
+def _record_llm_usage(llm_usage) -> None:
+    """LLM 호출 1건의 토큰·비용을 일일/월 사용량에 더한다(한도·급증 감지의 기준).
+    판단 실패로 저장하지 않는 경우에도 실제 과금은 일어났으므로 반드시 집계한다."""
+    if not llm_usage:
+        return
+    input_tokens = llm_usage.get("input_tokens") or 0
+    output_tokens = llm_usage.get("output_tokens") or 0
+    if not (input_tokens or output_tokens):
+        return
+    from app.services.settings_store import SettingsStore
+    from app.utils.cost import compute_llm_cost_usd
+    SettingsStore().increment_daily_usage(
+        calls=1,
+        cost_usd=compute_llm_cost_usd(
+            input_tokens, output_tokens,
+            llm_usage.get("cache_write_tokens"), llm_usage.get("cache_read_tokens"),
+        ),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
 
 def process_single_event(event) -> ProcessedResult:
     """
@@ -369,6 +405,24 @@ def process_single_event(event) -> ProcessedResult:
         analysis = classifier.classify(event, user_preferences_map)
         # LLM 사용량 정보 (결과 객체에 담겨 옴 — 병렬 처리 시 스레드 안전)
         llm_usage = analysis.llm_usage
+
+        # ② AI 고장: 저장하지 않고 다음 배치에서 다시 판단. 연속 실패가 한도에 닿으면 안전을 위해 알림.
+        if analysis.ai_failed:
+            try:
+                _record_llm_usage(llm_usage)
+            except Exception as e:
+                logger.warning(f"Usage record failed for {event.message_id[:30]}: {e}")
+            from app.services.learning_store import increment_ai_failure_count
+            persisted = increment_ai_failure_count(event.message_id)  # 재시작·다중 인스턴스 대비
+            if ai_failure_tracker.record_failure(event.message_id, persisted_count=persisted):
+                logger.warning(f"[{event.message_id[:30]}] AI failed {Config.AI_FAILURE_MAX_RETRIES}x — notifying for safety")
+                analysis.category = ImportanceCategory.NOTIFY
+                analysis.reason = f"AI 판단 {Config.AI_FAILURE_MAX_RETRIES}회 실패 - 안전을 위해 알림 전송"
+            else:
+                logger.warning(f"[{event.message_id[:30]}] AI failed — will retry next batch ({analysis.reason})")
+                return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="AI 판단 실패 - 다음 확인 때 다시 판단", source=AnalysisSource.LLM), targets=targets, notification_sent=False)
+        else:
+            ai_failure_tracker.clear(event.message_id)
     final_targets = []
     user_overrides = analysis.raw_data.get("user_overrides", {}) if analysis.raw_data else {}
     
@@ -427,24 +481,8 @@ def process_single_event(event) -> ProcessedResult:
             )
             logger.info(f"[{event.message_id[:30]}] Snapshot save result: {result}, tokens: in={input_tokens}, out={output_tokens}")
             
-            # ✅ 일일 사용량 업데이트 (LLM 호출이 있었던 경우만)
-            if llm_usage and (input_tokens or output_tokens):
-                from app.services.settings_store import SettingsStore
-                settings = SettingsStore()
-                # 비용 계산 (Claude Haiku 4.5 기준). 캐시 토큰도 반영해 과소측정 방지
-                # (Anthropic 표준 배수: cache write ≈ 1.25x, cache read ≈ 0.1x of input rate).
-                cost_usd = (
-                    (input_tokens or 0) * 0.80
-                    + (output_tokens or 0) * 4.00
-                    + (cache_write_tokens or 0) * 1.00
-                    + (cache_read_tokens or 0) * 0.08
-                ) / 1_000_000
-                settings.increment_daily_usage(
-                    calls=1,
-                    cost_usd=cost_usd,
-                    input_tokens=input_tokens or 0,
-                    output_tokens=output_tokens or 0
-                )
+            # ✅ 일일 사용량 업데이트 (LLM 호출이 있었던 경우만, 공식 단가 — app/utils/cost.py)
+            _record_llm_usage(llm_usage)
         except Exception as e:
             logger.warning(f"Snapshot error for {event.message_id[:30]}: {e}")
 

@@ -89,6 +89,13 @@ class Classifier:
         logger.info(f"[{event.message_id}] calling LLM for analysis...")
         llm_result = self.llm_service.analyze_email(event, user_preferences_map)
 
+        # AI 고장으로 만든 임시 결과는 점수 규칙을 적용하지 않는다.
+        # (적용하면 '안전하게 알림' 0.5가 임계값 0.7 미만이라 무시로 뒤집혀 영구 확정됨 — 2026-11-29 점검 ②)
+        # 판단은 호출자(process_single_event)가 다음 배치 재시도 / 반복 실패 시 안전 알림으로 처리한다.
+        if llm_result.ai_failed:
+            logger.warning(f"[{event.message_id}] AI judgment failed: {llm_result.reason}")
+            return llm_result
+
         # 요약 품질 검증
         llm_result.summary = self._validate_summary(llm_result.summary)
 
