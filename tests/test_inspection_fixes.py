@@ -262,19 +262,20 @@ from app.utils.cost import compute_llm_cost_usd
 
 
 class TestCostPricing:
-    def test_haiku_45_official_rates(self):
+    def test_haiku_45_us_region_rates(self):
+        # 운영 모델 ID가 us. 교차 리전 프로필 → 전역 단가($1/$5)의 1.1배
         M = 1_000_000
-        assert compute_llm_cost_usd(M, 0) == pytest.approx(1.00)
-        assert compute_llm_cost_usd(0, M) == pytest.approx(5.00)
-        assert compute_llm_cost_usd(0, 0, cache_write_tokens=M) == pytest.approx(1.25)
-        assert compute_llm_cost_usd(0, 0, cache_read_tokens=M) == pytest.approx(0.10)
+        assert compute_llm_cost_usd(M, 0) == pytest.approx(1.10)
+        assert compute_llm_cost_usd(0, M) == pytest.approx(5.50)
+        assert compute_llm_cost_usd(0, 0, cache_write_tokens=M) == pytest.approx(1.375)
+        assert compute_llm_cost_usd(0, 0, cache_read_tokens=M) == pytest.approx(0.11)
 
     def test_none_safe(self):
         assert compute_llm_cost_usd(None, None, None, None) == 0.0
 
     def test_typical_call(self):
         # 실제 운영 기록 예: 입력 1,225 / 출력 314 토큰
-        assert compute_llm_cost_usd(1225, 314) == pytest.approx((1225 * 1.0 + 314 * 5.0) / 1e6)
+        assert compute_llm_cost_usd(1225, 314) == pytest.approx((1225 * 1.10 + 314 * 5.50) / 1e6)
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +283,20 @@ class TestCostPricing:
 # ---------------------------------------------------------------------------
 
 class TestStrictParseAndUsage:
+    @pytest.mark.parametrize("bad", [
+        '{"category": "notifiy", "score": 0.1}',      # 오타
+        '{"category": "notify", "score": 1.5}',       # 범위 밖
+        '{"category": "silent", "score": "nan"}',     # 숫자 아님
+        '{"category": "notify", "score": 0.9, "user_overrides": []}',
+    ])
+    def test_invalid_values_are_failure(self, bad):
+        with pytest.raises(ValueError):
+            LLMService()._parse(bad)
+
+    def test_valid_values_accepted(self):
+        r = LLMService()._parse('{"category": "silent", "score": 0.2, "reason": "광고"}')
+        assert r.category == ImportanceCategory.SILENT and r.score == 0.2
+
     def test_incomplete_json_is_failure(self):
         svc = LLMService()
         with pytest.raises(ValueError):
@@ -318,7 +333,7 @@ class TestStrictParseAndUsage:
         monkeypatch.setattr(Config, "AWS_SECRET_ACCESS_KEY", "secret_test")
         client = LLMService()._init_client()
         assert client is not None and client.max_retries == 1
-        assert client.timeout.read == 30.0
+        assert getattr(client.timeout, "read", client.timeout) == 30.0
 
 
 class TestPersistedFailureCount:
@@ -405,7 +420,9 @@ class TestProcessSingleEventAiFailure:
 
     def test_third_failure_notifies_for_safety(self, monkeypatch):
         from app import main
-        saved, sent, _ = self._setup(monkeypatch, main, persisted=3)
+        saved, sent, usage_calls = self._setup(monkeypatch, main, persisted=3)
         r = main.process_single_event(_event("<retry3@x>"))
         assert r.notification_sent is True and len(sent) == 1
         assert saved and saved[0]["final_category"] == "notify"
+        real = [u for u in usage_calls if u]
+        assert len(real) == 1, "세 번째 실패의 비용은 한 번만 집계(이중 집계 금지)"

@@ -17,6 +17,7 @@ llm_service.py - AI(LLM) 이메일 분석 서비스
    "summary": "한국어 3줄 요약", "user_overrides": {"U12345": "silent"}}
 """
 import json
+import math
 import time
 from typing import Optional
 import httpx
@@ -38,6 +39,10 @@ class _TokenWatcherError(Exception):
         self.can_fallback = can_fallback
 
 
+# 알림으로 볼 AI 분류값(현재 지시문은 notify|silent, 옛 값 critical/important/normal 호환)
+_NOTIFY_CATEGORIES = {"critical", "important", "normal", "notify"}
+
+
 class LLMService:
     TW_FAIL_THRESHOLD = 3
     TW_CIRCUIT_TIMEOUT = 30
@@ -57,11 +62,13 @@ class LLMService:
         try:
             # 제한시간 명시: 기본값(읽기 600초 × 재시도 2회)이면 응답 없는 장애 때 배치 전체가 Cloud Run 한도(540초)까지
             # 매달리고 '실패'로 세지지도 않는다(2026-11-29 성능 교차 검토). 30초·재시도 1회면 실패가 제때 돌아온다.
+            # 숫자(초)로 넘긴다 — anthropic 1.x+는 httpx2 기반이라 httpx.Timeout 객체를 받지 않는다(Codex 최종 검토).
             return AnthropicBedrock(
                 aws_access_key=Config.AWS_ACCESS_KEY_ID, aws_secret_key=Config.AWS_SECRET_ACCESS_KEY, aws_region=Config.AWS_REGION,
-                timeout=httpx.Timeout(30.0, connect=5.0), max_retries=1,
+                timeout=30.0, max_retries=1,
             )
         except Exception:
+            logger.exception("Bedrock client initialization failed")
             return None
 
     def _init_tw_client(self) -> Optional[httpx.Client]:
@@ -331,6 +338,14 @@ class LLMService:
         # 필수 항목이 빠진 응답은 '정상 무시'가 아니라 실패로 본다(2026-11-29 교차 검토 반영)
         if not isinstance(p, dict) or "category" not in p or "score" not in p:
             raise ValueError("incomplete AI response (category/score missing)")
+        _raw_cat = str(p.get("category", "")).strip().lower()
+        if _raw_cat not in _NOTIFY_CATEGORIES and _raw_cat != "silent":
+            raise ValueError(f"invalid category: {_raw_cat!r}")  # 오타가 '정상 무시'로 영구 저장되지 않게
+        _score = float(p.get("score"))
+        if not math.isfinite(_score) or not 0.0 <= _score <= 1.0:
+            raise ValueError(f"invalid score: {_score!r}")
+        if not isinstance(p.get("user_overrides", {}), dict):
+            raise ValueError("user_overrides must be an object")
         cat=ImportanceCategory.NOTIFY if p.get("category","silent").lower() in ["critical","important","normal","notify"] else ImportanceCategory.SILENT
         summary = p.get("summary")
         if summary is not None:

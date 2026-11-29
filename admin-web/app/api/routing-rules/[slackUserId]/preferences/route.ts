@@ -76,10 +76,10 @@ export async function DELETE(
       return NextResponse.json({ error: "이 사용자의 차단 항목이 아닙니다" }, { status: 403 });
     }
 
-    await ref.delete();
-
-    // Audit Log 기록 (무엇을 해제했는지 남김)
-    await db.collection("audit_logs").add({
+    // 삭제와 감사 기록을 한 번에 처리(한쪽만 성공해 '해제됐는데 실패로 보이는' 상태 방지)
+    const batch = db.batch();
+    batch.delete(ref);
+    batch.set(db.collection("audit_logs").doc(), {
       actor_email: session.user?.email,
       action: "DELETE_PREFERENCE",
       target_slack_user_id: slackUserId,
@@ -90,6 +90,7 @@ export async function DELETE(
       },
       created_at: new Date().toISOString()
     });
+    await batch.commit();
 
     return NextResponse.json({ success: true });
   } catch (error) {

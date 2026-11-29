@@ -1,14 +1,16 @@
-google-api-python-client>=2.0.0
-google-auth>=2.0.0
-slack_sdk>=3.0.0
-pydantic>=2.0.0
-flask>=3.0.0
-flask-cors>=4.0.0
-gunicorn>=21.0.0
-python-dotenv>=1.0.0
-requests>=2.31.0
-google-cloud-firestore>=2.11.0
-anthropic[bedrock]>=0.34.0
-httpx>=0.27.0
-boto3>=1.34.0
-
+# 버전 고정(2026-11-29): 운영 이미지(2026-10-29 빌드, rev 00101)에 실제로 설치돼 정상 동작 중인 버전.
+# 하한(>=)만 두면 빌드할 때마다 최신판이 깔려, 예컨대 anthropic 최신판이 Haiku 4.5(Bedrock)와
+# 맞지 않는 API 버전을 보내 AI 판단이 전부 실패할 수 있다(Codex 최종 검토 지적). 올릴 때는 시험 후 함께 갱신.
+google-api-python-client==2.201.0
+google-auth==2.62.0
+slack_sdk==3.45.0
+pydantic==2.14.1
+flask==3.1.3
+flask-cors==6.0.5
+gunicorn==26.2.0
+python-dotenv==1.2.4
+requests==2.34.2
+google-cloud-firestore==2.34.1
+anthropic[bedrock]==2.3.0
+httpx==0.28.1
+boto3==1.43.121

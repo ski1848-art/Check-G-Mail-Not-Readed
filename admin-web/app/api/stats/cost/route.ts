@@ -8,9 +8,9 @@
  * 
  * [비용 계산]
  *   Claude Haiku 4.5 (AWS Bedrock) 기준:
- *   - 입력: $1.00/1M tokens   (Claude Haiku 4.5 공식 단가 — 2026-11-29 정정, 이전 0.80은 옛 모델 값)
- *   - 출력: $5.00/1M tokens
- *   - 캐시 읽기: $0.10/1M tokens, 캐시 쓰기: $1.25/1M tokens
+ *   - 입력: $1.10/1M tokens   (Haiku 4.5 미국 지역 프로필 — 2026-11-29 정정, 이전 0.80은 옛 모델 값)
+ *   - 출력: $5.50/1M tokens
+ *   - 캐시 읽기: $0.11/1M tokens, 캐시 쓰기: $1.375/1M tokens
  *   환경변수로 가격/환율 커스터마이징 가능.
  * 
  * [반환 데이터]
@@ -23,10 +23,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { getDb } from "@/lib/firebase-admin";
 const PRICING = {
-  input: parseFloat(process.env.LLM_PRICE_INPUT_PER_1M || "1.00"),
-  output: parseFloat(process.env.LLM_PRICE_OUTPUT_PER_1M || "5.00"),
-  cacheRead: parseFloat(process.env.LLM_PRICE_CACHE_READ_PER_1M || "0.10"),
-  cacheWrite: parseFloat(process.env.LLM_PRICE_CACHE_WRITE_PER_1M || "1.25"),
+  input: parseFloat(process.env.LLM_PRICE_INPUT_PER_1M || "1.10"),
+  output: parseFloat(process.env.LLM_PRICE_OUTPUT_PER_1M || "5.50"),
+  cacheRead: parseFloat(process.env.LLM_PRICE_CACHE_READ_PER_1M || "0.11"),
+  cacheWrite: parseFloat(process.env.LLM_PRICE_CACHE_WRITE_PER_1M || "1.375"),
 };
 
 // 환율 (환경변수로 설정 가능)

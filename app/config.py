@@ -71,11 +71,12 @@ class Config:
     # Defaults
     SCORE_THRESHOLD_NOTIFY = 0.50
 
-    # ── LLM 단가 (100만 토큰당 USD) — Claude Haiku 4.5 공식 단가. 관리자 화면과 같은 환경변수 이름 ──
-    LLM_PRICE_INPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_INPUT_PER_1M", "1.00"))
-    LLM_PRICE_OUTPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_OUTPUT_PER_1M", "5.00"))
-    LLM_PRICE_CACHE_WRITE_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_WRITE_PER_1M", "1.25"))
-    LLM_PRICE_CACHE_READ_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_READ_PER_1M", "0.10"))
+    # ── LLM 단가 (100만 토큰당 USD) — Claude Haiku 4.5, 미국 지역(us.) 교차 리전 프로필 기준.
+    #    지역 지정 프로필은 전역(global) 단가($1/$5)보다 10% 비싸다. 관리자 화면과 같은 환경변수 이름 ──
+    LLM_PRICE_INPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_INPUT_PER_1M", "1.10"))
+    LLM_PRICE_OUTPUT_PER_1M: float = float(os.environ.get("LLM_PRICE_OUTPUT_PER_1M", "5.50"))
+    LLM_PRICE_CACHE_WRITE_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_WRITE_PER_1M", "1.375"))
+    LLM_PRICE_CACHE_READ_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_READ_PER_1M", "0.11"))
 
     # AI 판단이 연속 실패한 메일을 '안전을 위해 알림'으로 넘기기까지의 시도 횟수
     AI_FAILURE_MAX_RETRIES: int = int(os.environ.get("AI_FAILURE_MAX_RETRIES", "3"))

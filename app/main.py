@@ -412,6 +412,7 @@ def process_single_event(event) -> ProcessedResult:
                 _record_llm_usage(llm_usage)
             except Exception as e:
                 logger.warning(f"Usage record failed for {event.message_id[:30]}: {e}")
+            llm_usage = None  # 위에서 집계했으므로 아래 저장 단계에서 다시 집계하지 않는다(이중 집계 방지)
             from app.services.learning_store import increment_ai_failure_count
             persisted = increment_ai_failure_count(event.message_id)  # 재시작·다중 인스턴스 대비
             if ai_failure_tracker.record_failure(event.message_id, persisted_count=persisted):

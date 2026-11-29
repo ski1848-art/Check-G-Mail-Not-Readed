@@ -103,7 +103,7 @@ gcloud run deploy ${SERVICE_NAME} \
     --set-env-vars TOKEN_WATCHER_URL="${TOKEN_WATCHER_URL}" \
     --set-env-vars TOKEN_WATCHER_KEY="${TOKEN_WATCHER_KEY}" \
     --set-env-vars INTERNAL_API_KEY="${INTERNAL_API_KEY}" \
-    --set-env-vars INTERNAL_INVOKER_EMAILS="${INTERNAL_INVOKER_EMAILS}" \
+    --set-env-vars "^|^INTERNAL_INVOKER_EMAILS=${INTERNAL_INVOKER_EMAILS}" \
     --set-env-vars INTERNAL_OIDC_AUDIENCE="${INTERNAL_OIDC_AUDIENCE}" \
     --set-secrets GOOGLE_APPLICATION_CREDENTIALS=gmail-notifier-sa-key:latest \
     --service-account="gmail-notifier-sa@${PROJECT_ID}.iam.gserviceaccount.com"
