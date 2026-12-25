@@ -172,6 +172,7 @@ def test_other_block_keywords_still_match_anywhere(clf):
     ("Slack 확인 코드: ABC-DEF", "no-reply@slack.com"), ("Slack confirmation code: ABC-DEF", "no-reply@slack.com"),
     ("123456 is your Instagram code", "no-reply@mail.instagram.com"), ("[보안코드] 123456", "noreply@example.com"),
     ("Your OTP is 123456", "noreply@example.com"), ("Your ChatGPT code is 123456", "noreply@example.com"),
+    ("Your Acme code is A1B2C3", "noreply@example.com"), ("Your Google code is G-482913", "noreply@example.com"),
 ])
 def test_verification_code_notifies_from_any_sender(clf, subject, sender):
     r = clf.classify(_event(subject, sender=sender))
@@ -715,7 +716,7 @@ def test_preferences_never_look_empty_when_storage_is_down(db, monkeypatch):
 @pytest.mark.parametrize("title", [
     "주식회사 한국자동화(으)로 부터 세금계산서가 발행 되었습니다.", "(주)비비드이벤트(으)로부터 전자세금계산서가 도착했습니다",
     "[채용 지원] 홍길동 · 이벤트 기획자", "[채용 지원] 김민수 · 마케팅 자동화 담당", "Production deployment failed for brand-guide",
-    "(주)비비드이벤트로부터 전자세금계산서가 발급되었습니다", "출금 실패 안내 및 재시도 방법",
+    "(주)비비드이벤트로부터 전자세금계산서가 발급되었습니다", "출금 실패 안내 및 재시도 방법", "결제 실패 안내를 드립니다 - 재시도 방법",
     "세미나실 대관 견적 요청이 접수됐어요.", "쿠폰 발송 실패 안내 및 재발송 방법", "제로페이 결제에 실패했습니다", "견적 요청하신 건 답변드립니다",
 ])
 def test_real_event_is_notified_even_with_promo_like_words(title):
