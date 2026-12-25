@@ -11,10 +11,10 @@
  *   - Firestore 복합 인덱스 오류 시 메모리 필터링으로 폴백
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 export async function GET(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { searchParams } = new URL(req.url);
@@ -74,7 +74,7 @@ export async function GET(req: NextRequest) {
       }
       
       return NextResponse.json(filteredDocs.slice(0, limit).map(doc => {
-        const data = doc.data();
+        const { summary, ...data } = doc.data(); // 요약에는 인증번호가 들어갈 수 있어 내려주지 않는다(화면도 안 씀)
         let timestamp = data.timestamp;
         if (timestamp && typeof timestamp.toDate === 'function') {
           timestamp = timestamp.toDate().toISOString();
@@ -92,7 +92,7 @@ export async function GET(req: NextRequest) {
     }
 
     const events = snapshot.docs.map((doc: any) => {
-      const data = doc.data();
+      const { summary, ...data } = doc.data();
       let timestamp = data.timestamp;
       if (timestamp && typeof timestamp.toDate === 'function') {
         timestamp = timestamp.toDate().toISOString();

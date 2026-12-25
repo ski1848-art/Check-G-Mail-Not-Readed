@@ -19,7 +19,7 @@ state.json
 dev.log
 
 # Node modules (admin-web)
-node_modules/
+node_modules
 .next/
 out/
 build/

@@ -8,15 +8,15 @@
  * 모든 변경은 audit_logs에 before/after 스냅샷과 함께 기록됨.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 import { FieldValue } from "firebase-admin/firestore";
 
 export async function GET(req: NextRequest, { params }: { params: { slackUserId: string } }) {
-  const db = getDb();
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const db = getDb();
   try {
     const doc = await db.collection("routing_rules").doc(params.slackUserId).get();
     if (!doc.exists) return NextResponse.json({ error: "사용자를 찾을 수 없습니다" }, { status: 404 });
@@ -28,10 +28,10 @@ export async function GET(req: NextRequest, { params }: { params: { slackUserId:
 }
 
 export async function PUT(req: NextRequest, { params }: { params: { slackUserId: string } }) {
-  const db = getDb();
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session || !session.user?.email) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const db = getDb();
   try {
     const body = await req.json();
     const { slack_display_name, gmail_accounts, enabled } = body;
@@ -69,10 +69,10 @@ export async function PUT(req: NextRequest, { params }: { params: { slackUserId:
 }
 
 export async function DELETE(req: NextRequest, { params }: { params: { slackUserId: string } }) {
-  const db = getDb();
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session || !session.user?.email) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const db = getDb();
   try {
     const docRef = db.collection("routing_rules").doc(params.slackUserId);
     const oldDoc = await docRef.get();

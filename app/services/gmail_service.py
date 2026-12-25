@@ -152,16 +152,43 @@ class GmailService:
         try:
             response = gmail_client.users().messages().list(userId='me', q=query, maxResults=max_results).execute()
             messages = response.get('messages', [])
-            for msg_ref in messages:
+        except Exception as e:
+            logger.error(f"Gmail API error for {user_email}: {e}")
+            return events
+
+        # 한 통씩 따로 처리한다 — 한 통을 못 읽어도 뒤의 메일은 계속 확인하고,
+        # 못 읽은 메일은 안 읽음 상태로 남아 있으므로 다음 배치에서 다시 시도된다.
+        for msg_ref in messages:
+            try:
                 message = gmail_client.users().messages().get(
                     userId='me', id=msg_ref['id'], format='full'
                 ).execute()
                 event = self._parse_gmail_message(message, user_email)
-                if event: events.append(event)
-        except Exception as e:
-            logger.error(f"Gmail API error for {user_email}: {e}")
+                if event:
+                    events.append(event)
+                else:
+                    logger.error(f"Gmail message parse failed for {user_email}: id={msg_ref['id']} (skipped, others continue)")
+            except Exception as e:
+                logger.error(f"Gmail message fetch failed for {user_email}: id={msg_ref.get('id')}: {e} (skipped, others continue)")
         return events
     
+    @staticmethod
+    def _extract_sender_address(from_header: str) -> str:
+        """From 헤더에서 실제 발신 주소만 뽑는다.
+
+        보낸 사람 '이름'에 '<noreply@hometax.go.kr>' 같은 가짜 주소를 넣은 메일이 공식 발신처로 보이지 않도록,
+        따옴표로 묶인 이름과 괄호 설명을 걷어낸 뒤 마지막 <주소>를 쓴다. (주소 형식이 특이하면 예전 방식)
+        """
+        header = from_header or ''
+        bare = re.sub(r'\\.', ' ', re.sub(r'"(?:\\.|[^"\\])*"', ' ', header))
+        nested = 1
+        while nested:  # 괄호 설명은 겹칠 수 있어 안쪽부터 모두 걷어낸다
+            bare, nested = re.subn(r'\([^()]*\)', ' ', bare)
+        found = re.findall(r'<([^<>\s]*@[^<>\s]*)>', bare)
+        if found:
+            return found[-1]
+        return header.split('<')[1].split('>')[0] if '<' in header else header
+
     def _parse_gmail_message(self, message: dict, owner_email: str) -> Optional[GmailEvent]:
         try:
             headers = message.get('payload', {}).get('headers', [])
@@ -169,8 +196,7 @@ class GmailService:
             subject = header_dict.get('subject', '(제목 없음)')
             from_header = header_dict.get('from', '')
             message_id = header_dict.get('message-id', message['id'])
-            sender = from_header
-            if '<' in from_header: sender = from_header.split('<')[1].split('>')[0]
+            sender = self._extract_sender_address(from_header)
 
             timestamp = datetime.now(timezone.utc)
             if message.get('internalDate'):

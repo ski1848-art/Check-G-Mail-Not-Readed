@@ -27,7 +27,7 @@ NEXTAUTH_SECRET=your-secret-key
 GOOGLE_CLIENT_ID=your-google-client-id
 GOOGLE_CLIENT_SECRET=your-google-client-secret
 
-# 접근 권한 설정
+# 접근 권한 설정 (정해진 사람만 들어오게 하려면 ALLOWED_EMAIL_DOMAIN을 비우고 ADMIN_EMAILS에만 적는다)
 ALLOWED_EMAIL_DOMAIN=company.com
 ADMIN_EMAILS=admin1@company.com,admin2@company.com
 

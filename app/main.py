@@ -36,6 +36,7 @@ from app.utils.state_store import create_state_store
 from app.services.gmail_service import GmailService
 from app.services.slack_service import SlackService
 from app.models import ProcessedResult, ImportanceCategory, GmailEvent, AnalysisResult, AnalysisSource, NotificationTarget
+from app.core.business_mail import is_verification_code
 from app.core.classifier import Classifier
 from app.core.router import Router
 
@@ -219,7 +220,7 @@ def trigger_notification():
         target_ids = data.get('target_ids', [])
         learn = data.get('learn', True)
 
-        from app.services.learning_store import get_email_event, delete_user_silent_preference
+        from app.services.learning_store import get_email_event, save_user_notify_preference
         event_dict = get_email_event(email_id)
         if not event_dict: return jsonify({"status": "error", "message": "Event not found"}), 404
 
@@ -252,30 +253,38 @@ def trigger_notification():
         if not target_ids: return jsonify({"status": "error", "message": "No targets available"}), 400
         targets = [NotificationTarget(target_id=tid, target_type="user" if tid.startswith('U') else "channel") for tid in target_ids]
 
-        # Send
-        if slack_service.send_notification(targets, event, analysis):
-            # 1. 학습: 기존에 차단(Silent) 되어 있었다면 해당 설정을 삭제함
-            if learn:
-                for tid in target_ids:
-                    if tid.startswith('U'):
-                        delete_user_silent_preference(user_id=tid, sender=event.sender, subject=event.subject)
-            
-            # 2. DB 업데이트 (reason 포함)
-            from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
-            db = _get_firestore_client()
-            if db:
-                db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id)).update({
-                    "final_category": "notify",
-                    "reason": "관리자가 수동으로 알림 전송 및 학습 처리함",
-                    "manually_triggered": True,
-                    "triggered_at": datetime.utcnow()
-                })
-            
-            for target in targets:
-                # 배치가 원래 메일 번호(event.message_id)로 확인하므로 같은 번호로 기록한다.
-                # (관리자 화면은 문서 이름 mid_…를 넘길 수 있음 — 2026-11-29 교차 검토 반영)
-                state_store.mark_processed(event.message_id, target.target_id, sender=event.sender, subject=event.subject)
-            return jsonify({"status": "success"}), 200
+        # 1. 학습: 이 발신자의 같은 종류 메일은 앞으로도 알림 (같은 유형의 기존 차단은 이 저장이 덮어써서 풀림)
+        # 보내기 전에 저장한다 — 보낸 뒤 저장이 실패하면 다시 눌러야 하는데, 그러면 같은 알림이 또 간다.
+        if learn:
+            users = [tid for tid in target_ids if tid.startswith('U')]
+            if not all([save_user_notify_preference(user_id=tid, sender=event.sender, subject=event.subject) for tid in users]):
+                return jsonify({"status": "error", "message": "'앞으로도 알리기'를 저장하지 못해 아직 보내지 않았습니다. 잠시 뒤 다시 눌러 주세요."}), 500
+
+        # 2. 전송. 이미 받은 사람은 뺀다 (오래된 화면에서 다시 눌러도 같은 알림이 두 번 가지 않게).
+        #    받은 사람은 곧바로 기록한다 (아래 DB 갱신이 실패해도 배치가 또 보내지 않도록)
+        waiting = [t for t in targets if not state_store.is_processed(event.message_id, t.target_id)]
+        already = len(targets) - len(waiting)
+        delivered = slack_service.deliver(waiting, event, analysis) if waiting else []
+        for target in delivered:
+            # 배치가 원래 메일 번호(event.message_id)로 확인하므로 같은 번호로 기록한다.
+            # (관리자 화면은 문서 이름 mid_…를 넘길 수 있음 — 2026-11-29 교차 검토 반영)
+            state_store.mark_processed(event.message_id, target.target_id, sender=event.sender, subject=event.subject)
+        if delivered or already:
+            # 3. DB 업데이트 (reason 포함). 이미 보낸 뒤라 여기서 실패해도 '전송 실패'로 알리지 않는다.
+            try:
+                from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
+                db = _get_firestore_client()
+                if db:
+                    db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id)).update({
+                        "final_category": "notify",
+                        "reason": "관리자가 수동으로 알림 전송 및 학습 처리함",
+                        "manually_triggered": True,
+                        "triggered_at": datetime.utcnow()
+                    })
+            except Exception as e:
+                logger.error(f"Event update failed after manual notification ({email_id}): {e}")
+
+            return jsonify({"status": "success", "sent": len(delivered), "already": already, "failed": len(waiting) - len(delivered)}), 200
         return jsonify({"status": "error", "message": "Slack send failed"}), 500
     except Exception as e:
         logger.error(f"Manual trigger failed: {e}", exc_info=True)
@@ -304,7 +313,7 @@ def block_notification():
             type_pattern = extract_email_type_pattern(subject)
             for tid in target_ids:
                 if tid.startswith('U'):
-                    save_user_silent_preference(user_id=tid, sender=sender, subject=subject)
+                    save_user_silent_preference(user_id=tid, sender=sender, subject=subject, keep_notify=False)
         
         # 2. DB 업데이트 (reason 포함)
         from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
@@ -352,7 +361,8 @@ def process_single_event(event) -> ProcessedResult:
     1. 라우팅 대상자 조회 (Router)
     2. 중복 체크: 이미 처리된 메일이면 캐시된 결과 재사용 (LLM 비용 절감)
     3. AI 분류 (Classifier): 규칙 기반 필터 → LLM 분석 → 임계값 적용
-    4. 규칙 기반 차단: 사용자가 Slack에서 차단한 발신자/유형 체크
+    4. 사람별 지정 적용: 직원이 Slack에서 차단한 유형은 그 사람만 제외(모두가 차단했으면 AI 판단 생략),
+       관리자가 '앞으로도 받기'로 지정한 유형은 AI 판단 없이 알림
     5. Firestore에 이메일 스냅샷 저장 + 일일 사용량 업데이트
     6. 중복 알림 방지 후 Slack 전송
     """
@@ -361,13 +371,34 @@ def process_single_event(event) -> ProcessedResult:
         return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="알림 대상자 없음", source=AnalysisSource.RULE), targets=[], notification_sent=False)
 
     # ✅ 중복 체크: LLM 호출 전에 이미 처리된 메일인지 확인 (비용 절감)
-    from app.services.learning_store import get_user_silent_preferences, get_email_event
+    from app.services.learning_store import get_user_preferences, get_user_decision, muted_patterns_for_ai, get_email_event, made_before
     try:
         existing_event = get_email_event(event.message_id)
+        prefs_by_user = {t.target_id: get_user_preferences(t.target_id) for t in targets if t.target_type == "user"}
     except Exception as e:
-        # Firestore 오류 시 LLM 호출 스킵 (비용 폭증 방지)
+        # Firestore 오류 시 LLM 호출 스킵 (비용 폭증 방지). 저장하지 않으므로 다음 배치에서 다시 처리된다.
         logger.error(f"[{event.message_id[:30]}] Firestore unavailable, skipping LLM: {e}")
         return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"Firestore 오류로 처리 보류", source=AnalysisSource.RULE), targets=targets, notification_sent=False)
+
+    # 사람별 지정: "silent"(직원이 차단) / "notify"(관리자가 앞으로도 받기로 지정) / None
+    decisions = {uid: get_user_decision(uid, event.sender, event.subject, prefs) for uid, prefs in prefs_by_user.items()}
+    wanted = "notify" in decisions.values()
+    all_muted = all(decisions.get(t.target_id) == "silent" for t in targets)
+
+    # '무시'로 저장된 기록이라도 다음 두 경우는 다시 판단한다. 같은 메일이 여러 메일함에 오면 먼저 처리된
+    # 메일함의 결과가 저장되므로, 그대로 쓰면 다른 메일함 직원의 지정이 순서에 따라 무시된다.
+    # 기록보다 나중에 생긴 지정은 보지 않는다 — [알림 전송]은 '앞으로'의 지정이라, 이미 지나간 같은 종류의
+    # 메일 수십 통이 다음 배치에서 한꺼번에 가면 안 된다.
+    if existing_event and existing_event.get("final_category") == "silent" and not existing_event.get("manually_blocked"):
+        saved_at = existing_event.get("created_at")
+        then = {
+            uid: get_user_decision(uid, event.sender, event.subject, [p for p in prefs if made_before(p, saved_at)])
+            for uid, prefs in prefs_by_user.items()
+        }
+        wanted_then = any(d == "notify" == then[uid] for uid, d in decisions.items())
+        not_muted_then = any(decisions.get(t.target_id) != "silent" and decisions.get(t.target_id) == then.get(t.target_id) for t in targets)
+        if wanted_then or (existing_event.get("muted_only") and not_muted_then):
+            existing_event = None
 
     if existing_event:
         # 이미 처리된 메일 → 기존 분석 결과 재사용, LLM 호출 스킵
@@ -384,16 +415,9 @@ def process_single_event(event) -> ProcessedResult:
             summary=existing_event.get('summary'),
             source=AnalysisSource.RULE  # 캐시된 결과임을 표시
         )
-        # user_overrides는 기존 결과에서 가져올 수 없으므로 빈 값 사용
         llm_usage = None
     else:
         # 신규 메일 → LLM 호출
-        user_preferences_map = {}
-        for target in targets:
-            if target.target_type == "user":
-                prefs = get_user_silent_preferences(target.target_id)
-                if prefs: user_preferences_map[target.target_id] = prefs
-
         # 배치 중 실시간 한도 체크 (병렬 스레드에서 한도 돌파 방지)
         from app.services.settings_store import SettingsStore
         mid_batch_settings = SettingsStore()
@@ -402,7 +426,13 @@ def process_single_event(event) -> ProcessedResult:
             logger.info(f"[BATCH] Daily limit reached mid-batch, skipping {event.subject[:50] if event.subject else ''}")
             return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"한도 초과 스킵: {reason}", source=AnalysisSource.RULE), targets=targets, notification_sent=False)
 
-        analysis = classifier.classify(event, user_preferences_map)
+        if all_muted:
+            # 받는 사람이 모두 직접 끈 유형 → 판단·요약 비용을 쓰지 않는다
+            analysis = AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="받는 직원 모두가 직접 차단한 유형", source=AnalysisSource.RULE)
+        elif wanted:
+            analysis = classifier.notify_with_summary(event, "관리자가 앞으로도 알림을 받기로 지정한 유형")
+        else:
+            analysis = classifier.classify(event, muted_patterns_for_ai(prefs_by_user, event.sender))
         # LLM 사용량 정보 (결과 객체에 담겨 옴 — 병렬 처리 시 스레드 안전)
         llm_usage = analysis.llm_usage
 
@@ -424,26 +454,13 @@ def process_single_event(event) -> ProcessedResult:
                 return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="AI 판단 실패 - 다음 확인 때 다시 판단", source=AnalysisSource.LLM), targets=targets, notification_sent=False)
         else:
             ai_failure_tracker.clear(event.message_id)
+
+    # 메일의 중요도(analysis)는 모두에게 같고, 차단은 차단한 본인에게만 적용한다
     final_targets = []
-    user_overrides = analysis.raw_data.get("user_overrides", {}) if analysis.raw_data else {}
-    
-    # ✅ 규칙 기반 차단: LLM 결과와 무관하게 사용자 차단 목록 직접 체크
-    from app.services.learning_store import should_silence_for_user
-    
     for target in targets:
-        # 1. 규칙 기반 차단 (최우선)
-        if target.target_type == "user" and should_silence_for_user(target.target_id, event.sender, event.subject):
-            logger.info(f"[{event.message_id[:30]}] Target {target.target_id} silenced by rule-based preference")
+        if decisions.get(target.target_id) == "silent":
+            logger.info(f"[{event.message_id[:30]}] Target {target.target_id} silenced by own preference")
             continue
-        
-        # 2. LLM user_overrides (보조)
-        if target.target_id in user_overrides:
-            if user_overrides[target.target_id] == "silent": continue
-            elif user_overrides[target.target_id] == "notify":
-                final_targets.append(target)
-                continue
-        
-        # 3. 기본: 분석 결과에 따라
         if analysis.category == ImportanceCategory.NOTIFY:
             final_targets.append(target)
 
@@ -479,6 +496,7 @@ def process_single_event(event) -> ProcessedResult:
                 llm_output_tokens=output_tokens,
                 llm_cache_read_tokens=cache_read_tokens,
                 llm_cache_write_tokens=cache_write_tokens,
+                muted_only=all_muted,
             )
             logger.info(f"[{event.message_id[:30]}] Snapshot save result: {result}, tokens: in={input_tokens}, out={output_tokens}")
             
@@ -489,7 +507,14 @@ def process_single_event(event) -> ProcessedResult:
 
     if not final_targets: return ProcessedResult(event=event, analysis=analysis, targets=[], notification_sent=False)
     
-    new_targets = [t for t in final_targets if not state_store.is_processed(event.message_id, t.target_id) and not state_store.is_duplicate_by_content(event.sender, event.subject, t.target_id, window_minutes=10)]
+    # 같은 제목은 10분에 한 번만 보내되, 인증번호는 다시 요청한 새 번호가 늦지 않도록 예외로 둔다
+    # (같은 메일이 두 번 가는 것은 is_processed가 메일 번호로 막는다)
+    allow_repeat = is_verification_code(event.subject)
+    new_targets = [
+        t for t in final_targets
+        if not state_store.is_processed(event.message_id, t.target_id)
+        and (allow_repeat or not state_store.is_duplicate_by_content(event.sender, event.subject, t.target_id, window_minutes=10))
+    ]
     
     if not new_targets: return ProcessedResult(event=event, analysis=analysis, targets=final_targets, notification_sent=False)
     
@@ -499,10 +524,12 @@ def process_single_event(event) -> ProcessedResult:
             state_store.mark_processed(event.message_id, t.target_id, sender=event.sender, subject=event.subject)
         return ProcessedResult(event=event, analysis=analysis, targets=new_targets, notification_sent=True)
 
-    if slack_service.send_notification(new_targets, event, analysis):
-        for t in new_targets:
-            state_store.mark_processed(event.message_id, t.target_id, sender=event.sender, subject=event.subject)
-        return ProcessedResult(event=event, analysis=analysis, targets=new_targets, notification_sent=True)
+    # 받은 사람만 '보냄'으로 기록한다. 실패한 사람은 기록이 없으므로 다음 배치에서 그 사람에게만 다시 보낸다.
+    delivered = slack_service.deliver(new_targets, event, analysis)
+    for t in delivered:
+        state_store.mark_processed(event.message_id, t.target_id, sender=event.sender, subject=event.subject)
+    if delivered:
+        return ProcessedResult(event=event, analysis=analysis, targets=delivered, notification_sent=True)
     return ProcessedResult(event=event, analysis=analysis, targets=new_targets, notification_sent=False)
 
 def _send_slack_response(response_url: str, data: dict):

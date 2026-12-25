@@ -127,7 +127,7 @@ export default function EventsPage() {
   }, [autoRefresh, fetchEvents]);
 
   const handleManualTrigger = async (emailId: string) => {
-    if (!confirm("이 메일에 대한 알림을 즉시 전송하고, 앞으로도 이 발신자의 메일은 알림을 보내도록 학습하시겠습니까?")) return;
+    if (!confirm("이 메일을 지금 바로 알리고, 앞으로 이 발신자가 보내는 같은 종류의 메일도 계속 알릴까요?\n\n이 메일을 받는 담당 직원 모두에게 적용됩니다. 직원이 나중에 [이런 알림 차단]을 누르면 그 직원만 꺼집니다.")) return;
     
     setTriggeringId(emailId);
     try {
@@ -137,7 +137,13 @@ export default function EventsPage() {
       const data = await res.json();
       
       if (res.ok) {
-        toast("알림 전송 및 학습 요청이 완료되었습니다.", "success");
+        if (data.failed > 0) {
+          toast(`${data.sent}명에게 보냈고 ${data.failed}명에게는 보내지 못했습니다. 안 읽은 메일이면 잠시 뒤 자동으로 다시 보냅니다.`, "error");
+        } else if (data.sent === 0) {
+          toast("이미 모두 받은 메일이라 다시 보내지 않았습니다. 같은 종류의 메일은 앞으로도 알립니다.", "success");
+        } else {
+          toast("알림을 보냈습니다. 같은 종류의 메일은 앞으로도 알립니다.", "success");
+        }
         fetchEvents();
       } else {
         toast(`전송 실패: ${data.error || "알 수 없는 오류"}`, "error");

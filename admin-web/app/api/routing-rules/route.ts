@@ -12,12 +12,12 @@
  * 모든 변경은 audit_logs에 자동 기록됨.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 import { FieldValue } from "firebase-admin/firestore";
 
 export async function GET(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();
@@ -32,10 +32,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const db = getDb();
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session || !session.user?.email) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const db = getDb();
   try {
     const body = await req.json();
     const { slack_user_id, slack_display_name, gmail_accounts, enabled } = body;

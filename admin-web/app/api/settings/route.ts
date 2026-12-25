@@ -13,7 +13,7 @@
  *   - urgent_keywords[]: 긴급 키워드 (제목에 포함 시 즉시 NOTIFY)
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 import { SETTINGS_COLLECTION, SETTINGS_DOC } from "@/lib/constants";
 
@@ -32,7 +32,7 @@ const DEFAULT_SETTINGS = {
 
 // GET /api/settings
 export async function GET(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();
@@ -53,7 +53,7 @@ export async function GET(req: NextRequest) {
 
 // PUT /api/settings
 export async function PUT(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();

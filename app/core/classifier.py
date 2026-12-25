@@ -4,13 +4,16 @@ classifier.py - 이메일 중요도 분류 파이프라인
 [4단계 분류 프로세스]
   Step 0-1: 규칙 기반 필터 (_apply_rules)
     - 블랙리스트 도메인 → 즉시 SILENT
-    - 스팸 키워드 → 즉시 SILENT
-    - 화이트리스트 도메인 → 즉시 NOTIFY (AI 요약은 별도 호출)
+    - 차단 키워드 → 즉시 SILENT ('광고'는 '(광고)' 표시가 있을 때만)
+    - 화이트리스트 도메인 / 무조건 알림 키워드 / 인증번호 → 즉시 NOTIFY (AI 요약은 별도 호출)
+    - 발신 전용(no-reply) 주소 → 견적서·계산서 같은 업무 종류는 NOTIFY, 애매하면 AI 판단, 나머지 SILENT
+      (종류 목록: app/core/business_mail.py)
 
   Step 2: AI 분석 (LLMService.analyze_email)
     - 메일 제목/발신자/스니펫을 Claude에게 전달 (본문은 전달하지 않음)
-    - 사용자별 차단 패턴(user_preferences_map)도 함께 전달
-    - JSON 응답: {score, category, reason, summary, user_overrides}
+    - 직원별 차단 목록(muted_patterns)도 참고로 전달하되, 같은 발신자의 차단은 뺀 것만 받는다
+      (이유: learning_store.muted_patterns_for_ai). 차단은 main.process_single_event에서 사람별로 적용
+    - JSON 응답: {score, category, reason, summary}
 
   Step 3: 임계값 적용 (_apply_thresholds)
     - AI 점수가 score_threshold_notify 이상이면 NOTIFY, 미만이면 SILENT
@@ -23,9 +26,10 @@ classifier.py - 이메일 중요도 분류 파이프라인
 [설정 소스]
   Firestore system_settings (동적) + config/spam_filter.json (정적 기본값)
 """
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from app.models import GmailEvent, AnalysisResult, ImportanceCategory, AnalysisSource
 from app.config import Config
+from app.core import business_mail
 from app.services.llm_service import LLMService
 from app.utils.logger import get_logger
 
@@ -66,7 +70,15 @@ class Classifier:
             return None
         return summary
 
-    def classify(self, event: GmailEvent, user_preferences_map: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> AnalysisResult:
+    def notify_with_summary(self, event: GmailEvent, reason: str) -> AnalysisResult:
+        """AI 판단 없이 알림으로 정하고 요약만 만든다 (규칙으로 알림이 정해진 메일용)."""
+        summary, usage = self.llm_service.summarize_email(event)
+        return AnalysisResult(
+            score=1.0, category=ImportanceCategory.NOTIFY, reason=reason,
+            summary=self._validate_summary(summary), source=AnalysisSource.RULE, llm_usage=usage,
+        )
+
+    def classify(self, event: GmailEvent, muted_patterns: Optional[Dict[str, Any]] = None) -> AnalysisResult:
         """
         Execute the 3-step classification pipeline with dynamic settings.
         """
@@ -78,16 +90,16 @@ class Classifier:
             if rule_result.category == ImportanceCategory.NOTIFY:
                 # 규칙으로 알림 대상(화이트리스트 등)인 경우 요약만 경량 호출 (전체 분류 불필요)
                 logger.info(f"[{event.message_id}] RULE is NOTIFY, calling summarize_email for summary...")
-                summary, usage = self.llm_service.summarize_email(event)
-                rule_result.summary = self._validate_summary(summary)
-                rule_result.llm_usage = usage
+                rule_result = self.notify_with_summary(event, rule_result.reason)
 
             logger.info(f"[{event.message_id}] Classified by RULE: {rule_result.category}")
             return rule_result
 
         # Step 2: LLM Analysis
         logger.info(f"[{event.message_id}] calling LLM for analysis...")
-        llm_result = self.llm_service.analyze_email(event, user_preferences_map)
+        # 규칙을 지나온 발신 전용 메일은 '업무일 수도 있는 종류'뿐이므로 AI에게 그 사정을 알려 준다
+        hint = business_mail.classify_noreply(event.subject) if self._is_noreply(event.sender, config) else None
+        llm_result = self.llm_service.analyze_email(event, muted_patterns, noreply_kind=hint[1] if hint else None)
 
         # AI 고장으로 만든 임시 결과는 점수 규칙을 적용하지 않는다.
         # (적용하면 '안전하게 알림' 0.5가 임계값 0.7 미만이라 무시로 뒤집혀 영구 확정됨 — 2026-11-29 점검 ②)
@@ -116,9 +128,13 @@ class Classifier:
 
         return final_result
 
+    @staticmethod
+    def _is_noreply(sender: Optional[str], config: Dict[str, Any]) -> bool:
+        s = (sender or "").lower()
+        return any(s.startswith(p) or f"<{p}" in s for p in config.get("noreply_patterns", []))
+
     def _apply_rules(self, event: GmailEvent, config: Dict[str, Any]) -> Optional[AnalysisResult]:
-        subject_raw = event.subject or ""
-        subject = subject_raw.lower()
+        subject = event.subject or ""
         sender = (event.sender or "").lower()
 
         # 1. Blacklist / Spam Keywords -> SILENT
@@ -126,23 +142,34 @@ class Classifier:
             matched_domain = next(d for d in config["blacklist_domains"] if d in sender)
             return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"차단된 발신처 (블랙리스트: {matched_domain})", source=AnalysisSource.RULE)
         
-        if any(k in subject for k in config["spam_keywords"]):
-            matched_keyword = next(k for k in config["spam_keywords"] if k in subject)
+        matched_keyword = next((k for k in config["spam_keywords"] if business_mail.keyword_in_subject(k, subject)), None)
+        if matched_keyword:
             return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"광고/스팸 키워드 포함 ({matched_keyword})", source=AnalysisSource.RULE)
             
         # 2. Whitelist -> NOTIFY (공식 파트너사 등은 유지, no-reply보다 우선)
         if any(d in sender for d in config["whitelist_domains"]):
             return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason=f"공식 발신처 (화이트리스트: {sender})", source=AnalysisSource.RULE)
 
-        # 3. no-reply 발신자 자동 SILENT
-        noreply_patterns = config.get("noreply_patterns", [])
-        for pattern in noreply_patterns:
-            if sender.startswith(pattern) or f"<{pattern}" in sender:
+        # 3. 무조건 알림 키워드 (관리자 화면 [키워드] 탭) — '(광고)' 표시 메일은 제외
+        if not business_mail.is_ad_labeled(subject):
+            urgent = next((k for k in config.get("urgent_keywords", []) if business_mail.keyword_in_subject(k, subject)), None)
+            if urgent:
+                return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason=f"무조건 알림 키워드 포함 ({urgent})", source=AnalysisSource.RULE)
+
+        # 4. 인증번호 → 발신자와 상관없이 NOTIFY
+        if business_mail.is_verification_code(subject):
+            return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason="인증번호 메일", source=AnalysisSource.RULE)
+
+        # 5. 발신 전용(no-reply) 주소 → 업무 종류만 살리고 나머지는 SILENT
+        if self._is_noreply(sender, config):
+            kind = business_mail.classify_noreply(subject)
+            if kind is None:
                 return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason="no-reply sender", source=AnalysisSource.RULE)
+            action, label = kind
+            if action == business_mail.NOTIFY:
+                return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason=f"발신 전용 주소로 온 업무 메일 ({label})", source=AnalysisSource.RULE)
 
-        # 키워드 기반 자동 알림(urgent_keywords)은 제거되었습니다.
-        # 이제 모든 일반 메일은 LLM(AI)이 문맥을 분석하여 결정합니다.
-
+        # 그 외 모든 메일은 LLM(AI)이 문맥을 분석하여 결정한다.
         return None
 
     def _apply_thresholds(self, result: AnalysisResult, config: Dict[str, Any]) -> AnalysisResult:

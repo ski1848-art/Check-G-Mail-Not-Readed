@@ -7,13 +7,13 @@
  * Firestore user_feedback 컬렉션에서 preference="silent"인 문서를 조회.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 export async function GET(
   req: NextRequest,
   { params }: { params: { slackUserId: string } }
 ) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { slackUserId } = params;
@@ -48,7 +48,7 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: { slackUserId: string } }
 ) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { slackUserId } = params;
@@ -76,9 +76,18 @@ export async function DELETE(
       return NextResponse.json({ error: "이 사용자의 차단 항목이 아닙니다" }, { status: 403 });
     }
 
+    if (data.preference === "notify") {
+      return NextResponse.json({ success: true }); // 그사이 '앞으로도 받기'로 바뀜 — 이미 차단이 아니다
+    }
+
     // 삭제와 감사 기록을 한 번에 처리(한쪽만 성공해 '해제됐는데 실패로 보이는' 상태 방지)
     const batch = db.batch();
-    batch.delete(ref);
+    if (data.restore_notify === true) {
+      // 관리자가 '앞으로도 받기'로 지정했던 유형 → 지우지 않고 그 지정으로 되돌린다 (learning_store.py와 같은 기준)
+      batch.update(ref, { preference: "notify", restore_notify: false, created_at: new Date().toISOString() });
+    } else {
+      batch.delete(ref);
+    }
     batch.set(db.collection("audit_logs").doc(), {
       actor_email: session.user?.email,
       action: "DELETE_PREFERENCE",

@@ -171,7 +171,7 @@ class TestClassifierSkipsThresholdOnFailure:
         })
         failed = AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY,
                                 reason="AI 분석 실패 - 안전을 위해 알림 전송", source=AnalysisSource.LLM, ai_failed=True)
-        monkeypatch.setattr(clf.llm_service, "analyze_email", lambda e, upm=None: failed)
+        monkeypatch.setattr(clf.llm_service, "analyze_email", lambda e, *a, **k: failed)
         called = []
         monkeypatch.setattr(clf.llm_service, "summarize_email", lambda e: called.append(e) or (None, None))
         r = clf.classify(_event())
@@ -287,7 +287,6 @@ class TestStrictParseAndUsage:
         '{"category": "notifiy", "score": 0.1}',      # 오타
         '{"category": "notify", "score": 1.5}',       # 범위 밖
         '{"category": "silent", "score": "nan"}',     # 숫자 아님
-        '{"category": "notify", "score": 0.9, "user_overrides": []}',
     ])
     def test_invalid_values_are_failure(self, bad):
         with pytest.raises(ValueError):
@@ -375,8 +374,8 @@ class TestRoutes:
             "timestamp": datetime.now(), "summary": None, "reason": "r",
         })
         monkeypatch.setattr(ls, "_get_firestore_client", lambda: None)
-        monkeypatch.setattr(ls, "delete_user_silent_preference", lambda **k: True)
-        monkeypatch.setattr(main.slack_service, "send_notification", lambda *a, **k: True)
+        monkeypatch.setattr(ls, "save_user_notify_preference", lambda **k: True)
+        monkeypatch.setattr(main.slack_service, "deliver", lambda t, e, a: list(t))
         marked = []
         monkeypatch.setattr(main.state_store, "mark_processed", lambda mid, tid, **k: marked.append(mid))
         r = c.post("/trigger-notification", json={"email_id": email_event_doc_id(raw), "target_ids": ["U1"]},
@@ -391,8 +390,7 @@ class TestProcessSingleEventAiFailure:
         from app.models import NotificationTarget
         monkeypatch.setattr(main.router, "get_targets", lambda e: [NotificationTarget(target_id="U1", target_type="user")])
         monkeypatch.setattr(ls, "get_email_event", lambda mid: None)
-        monkeypatch.setattr(ls, "get_user_silent_preferences", lambda uid: [])
-        monkeypatch.setattr(ls, "should_silence_for_user", lambda *a: False)
+        monkeypatch.setattr(ls, "get_user_preferences", lambda uid: [])
         monkeypatch.setattr(ls, "increment_ai_failure_count", lambda mid: persisted)
         saved = []
         monkeypatch.setattr(ls, "save_email_event_snapshot", lambda **k: saved.append(k) or True)
@@ -402,9 +400,9 @@ class TestProcessSingleEventAiFailure:
         monkeypatch.setattr(main, "_record_llm_usage", lambda u: usage_calls.append(u))
         failed = AnalysisResult(score=0.5, category=ImportanceCategory.NOTIFY, reason="AI 분석 실패 - 안전을 위해 알림 전송",
                                 source=AnalysisSource.LLM, ai_failed=True, llm_usage={"input_tokens": 10, "output_tokens": 2})
-        monkeypatch.setattr(main.classifier, "classify", lambda e, upm=None: failed)
+        monkeypatch.setattr(main.classifier, "classify", lambda e, *a, **k: failed)
         sent = []
-        monkeypatch.setattr(main.slack_service, "send_notification", lambda t, e, a: sent.append(a) or True)
+        monkeypatch.setattr(main.slack_service, "deliver", lambda t, e, a: sent.append(a) or list(t))
         monkeypatch.setattr(main.state_store, "is_processed", lambda *a: False)
         monkeypatch.setattr(main.state_store, "is_duplicate_by_content", lambda *a, **k: False)
         monkeypatch.setattr(main.state_store, "mark_processed", lambda *a, **k: None)

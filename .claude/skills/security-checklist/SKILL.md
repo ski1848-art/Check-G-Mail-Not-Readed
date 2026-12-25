@@ -47,7 +47,7 @@ trivy fs --scanners vuln,secret --severity HIGH,CRITICAL --quiet .   # 선택
 
 ### 인증
 - [ ] `admin-web/app/api/**/route.ts`의 모든 핸들러가 `getServerSession()` (next-auth) 호출 후 세션 없으면 401 반환하는지 확인 — 기존 12개 라우트(routing-rules, settings, email-events, stats, audit-logs, system 등) 전부 적용된 패턴이므로 신규/수정 라우트도 동일하게 유지
-- [ ] `admin-web/app/api/auth/[...nextauth]/route.ts`의 `signIn` 콜백(`ALLOWED_EMAIL_DOMAIN` / `ADMIN_EMAILS` 화이트리스트)을 우회할 수 있는 경로가 없는지 확인
+- [ ] 새 API Route가 `getServerSession()`이 아니라 `lib/auth.ts`의 `getAdminSession()`으로 접근 허용을 확인하는지, `lib/auth.ts`의 기준(`ALLOWED_EMAIL_DOMAIN` / `ADMIN_EMAILS`)을 우회할 수 있는 경로가 없는지 확인
 - [ ] `admin-web/lib/firebase-admin.ts`의 `getDb()` / `getAuth()`는 서버 전용 — `"use client"` 컴포넌트에서 import 금지 (클라이언트 번들에 서비스 계정 정보 유입 방지)
 
 ### Firestore 접근

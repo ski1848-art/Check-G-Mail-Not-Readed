@@ -13,7 +13,7 @@
  *   daily_usage/{YYYY-MM-DD}: { calls, cost_usd, input_tokens, output_tokens }
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 import { SYSTEM_CONTROL_COLLECTION, SYSTEM_CONTROL_DOC, DAILY_USAGE_COLLECTION, BACKEND_URL } from "@/lib/constants";
 import { backendHeaders } from "@/lib/backend";
@@ -22,7 +22,7 @@ import { backendHeaders } from "@/lib/backend";
  * GET /api/system - 시스템 상태 조회
  */
 export async function GET(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();
@@ -77,7 +77,7 @@ export async function GET(req: NextRequest) {
  * POST /api/system - 시스템 제어 (중지/재시작/수동 실행)
  */
 export async function POST(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();

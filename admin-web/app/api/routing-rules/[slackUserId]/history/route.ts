@@ -5,13 +5,13 @@
  * Firestore email_events에서 slack_targets 배열에 해당 사용자 ID가 포함된 문서를 조회.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 export async function GET(
   req: NextRequest,
   { params }: { params: { slackUserId: string } }
 ) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { slackUserId } = params;

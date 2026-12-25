@@ -215,7 +215,7 @@ export default function SettingsPage() {
             <h3 className="text-lg font-bold flex items-center gap-2 text-green-700 mb-1">
               <ShieldCheck className="h-5 w-5" /> 무조건 알림 키워드
             </h3>
-            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 포함되면 AI 분석 없이 즉시 알림을 보냅니다.</p>
+            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 있으면 AI 판단 없이 바로 알림을 보냅니다. 단, ‘(광고)’ 표시나 아래 차단 키워드가 있는 메일, 블랙리스트 도메인의 메일, 직원이 직접 차단한 메일은 보내지 않습니다.</p>
             <div className="flex gap-2 mb-4">
               <input 
                 placeholder="새 키워드 추가..." 
@@ -241,7 +241,7 @@ export default function SettingsPage() {
             <h3 className="text-lg font-bold flex items-center gap-2 text-red-700 mb-1">
               <AlertTriangle className="h-5 w-5" /> 무조건 차단 키워드
             </h3>
-            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 포함되면 즉시 차단합니다.</p>
+            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 있으면 바로 차단합니다. ‘광고’는 ‘(광고)’처럼 광고 표시가 있을 때만 차단하고, ‘광고계정 안내’ 같은 업무 메일은 AI가 판단합니다. 메일 모니터링에서 [알림 전송]으로 계속 받기로 한 종류는 예외입니다.</p>
             <div className="flex gap-2 mb-4">
               <input 
                 placeholder="새 스팸 키워드 추가..." 

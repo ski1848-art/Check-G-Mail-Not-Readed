@@ -13,6 +13,7 @@ import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
 import { getServerSession } from "next-auth";
+import { isAllowedEmail } from "@/lib/auth";
 import { Providers } from "@/components/providers";
 import { Navigation } from "@/app/components/Navigation";
 
@@ -29,14 +30,23 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const session = await getServerSession();
+  const allowed = isAllowedEmail(session?.user?.email);
 
   return (
     <html lang="ko">
       <body className={inter.className}>
         <Providers>
-          {session && <Navigation session={session} />}
+          {session && allowed && <Navigation session={session} />}
           <main className="container mx-auto px-6 py-8">
-            {children}
+            {session && !allowed ? (
+              <div className="card p-6 text-center">
+                <p className="font-bold text-gray-900">이 화면을 볼 권한이 없습니다</p>
+                <p className="mt-2 text-sm text-gray-500">필요하시면 시스템 담당자에게 요청해 주세요.</p>
+                <a href="/api/auth/signout?callbackUrl=/login" className="mt-4 inline-block text-sm text-blue-600 underline">다른 계정으로 로그인</a>
+              </div>
+            ) : (
+              children
+            )}
           </main>
         </Providers>
       </body>

@@ -11,9 +11,12 @@ Firestore 장애 시에도 메인 알림 파이프라인은 계속 동작해야 
 """
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import re
+import unicodedata
 from typing import Optional, Dict, Any, Tuple, List
 from app.config import Config
+from app.core.business_mail import is_ad_labeled
 from app.utils.logger import get_logger
 
 logger = get_logger("learning_store")
@@ -100,6 +103,10 @@ COLLECTION_USER_FEEDBACK = "user_feedback"
 # User Explicit Feedback (사용자 명시적 피드백)
 # =============================================
 
+# 유형 패턴 추출 시 제목 길이 상한 (정규식 지연 방어)
+_SUBJECT_MAX_LEN_FOR_PATTERN = 1000
+
+
 def extract_email_type_pattern(subject: Optional[str]) -> str:
     """
     메일 제목에서 "유형 패턴"을 추출.
@@ -110,12 +117,12 @@ def extract_email_type_pattern(subject: Optional[str]) -> str:
     - "[NHN Domain] whatsell.co.kr 도메인명 기간연장 안내" → "[NHN Domain] 도메인 기간연장 안내"
     - "Re: 회의 일정 조율" → "Re: 회의 관련"
     """
-    import re
-    
     if not subject:
         return "일반 메일"
-    
-    original = subject.strip()
+
+    # 알려진 유형 정규식(.*A.*B.* 꼴)은 제목 길이의 세제곱으로 느려지므로 상한을 둔다.
+    # (실측: 10,000자 악성 제목 3.9초 → 1,000자 0.004초. 정상 제목은 영향 없음)
+    original = subject.strip()[:_SUBJECT_MAX_LEN_FOR_PATTERN]
     
     # 1. 접두사 추출 (예: [그리팅], [NHN Domain], Re:, Fwd:)
     prefix_match = re.match(r'^(\[.+?\]|Re:|RE:|Fwd:|FW:)\s*', original)
@@ -189,11 +196,31 @@ def extract_email_type_pattern(subject: Optional[str]) -> str:
     return result if result else "일반 메일"
 
 
-def save_user_silent_preference(user_id: str, sender: str, subject: Optional[str] = None) -> bool:
+def save_user_silent_preference(user_id: str, sender: str, subject: Optional[str] = None, keep_notify: bool = True) -> bool:
     """
     사용자가 특정 발신자의 특정 유형 메일을 '알림 불필요'로 지정했음을 저장.
     subject에서 유형 패턴을 추출하여 저장.
+    keep_notify: 관리자의 '앞으로도 받기' 지정을 기억해 두었다가 차단을 풀 때 되돌릴지.
+                 관리자가 직접 차단할 때는 False — 잘못 누른 '받기'를 바로잡는 것이라 되살아나면 안 된다.
     """
+    return _save_user_preference(user_id, sender, subject, "silent", keep_notify)
+
+
+def save_user_notify_preference(user_id: str, sender: str, subject: Optional[str] = None) -> bool:
+    """
+    관리자가 [알림 전송]으로 '앞으로도 받기'를 지정했음을 저장.
+    문서 이름이 차단과 같아서(사용자+발신자+유형) 같은 유형의 기존 차단은 이 저장으로 풀리고,
+    나중에 직원이 [이런 알림 차단]을 누르면 반대로 차단이 이 지정을 덮어쓴다.
+    """
+    return _save_user_preference(user_id, sender, subject, "notify")
+
+
+def _pref_data(doc_ref) -> Dict[str, Any]:
+    data = doc_ref.get().to_dict()
+    return data if isinstance(data, dict) else {}
+
+
+def _save_user_preference(user_id: str, sender: str, subject: Optional[str], preference: str, keep_notify: bool = False) -> bool:
     db = _get_firestore_client()
     if db is None:
         return False
@@ -214,11 +241,16 @@ def save_user_silent_preference(user_id: str, sender: str, subject: Optional[str
             "sender": sender,
             "subject_pattern": type_pattern,  # 추출된 유형 패턴
             "original_subject": subject[:200] if subject else None,  # 원본 제목 (디버깅용)
-            "preference": "silent",
+            "preference": preference,
             "created_at": datetime.utcnow().isoformat()
         }
+        if preference == "silent" and keep_notify:
+            # 관리자가 '앞으로도 받기'로 지정했던 유형이면 표시해 두고, 차단을 풀 때 그 지정으로 되돌린다
+            previous = _pref_data(doc_ref)
+            if previous.get("preference") == "notify" or previous.get("restore_notify") is True:
+                doc_data["restore_notify"] = True
         doc_ref.set(doc_data)
-        logger.info(f"Saved user preference: {user_id} wants silent for {sender} (type: {type_pattern})")
+        logger.info(f"Saved user preference: {user_id} wants {preference} for {sender} (type: {type_pattern})")
         return True
     except Exception as e:
         logger.warning(f"Failed to save user preference: {e}")
@@ -227,8 +259,9 @@ def save_user_silent_preference(user_id: str, sender: str, subject: Optional[str
 
 def delete_user_silent_preference(user_id: str, sender: str, subject: Optional[str] = None) -> bool:
     """
-    사용자가 이전에 차단했던 선호도를 삭제 (알림 다시 받기).
+    사용자가 이전에 차단했던 선호도를 해제 (알림 다시 받기).
     subject에서 유형 패턴을 추출하여 매칭.
+    관리자의 '앞으로도 받기' 지정은 지우지 않는다 — 지우면 '다시 받기'를 눌렀는데 오히려 알림이 끊긴다.
     """
     db = _get_firestore_client()
     if db is None:
@@ -241,7 +274,15 @@ def delete_user_silent_preference(user_id: str, sender: str, subject: Optional[s
         combined = f"{user_id}_{sender}_{type_pattern}"
         doc_id = hashlib.sha256(combined.encode()).hexdigest()[:32]
         
-        db.collection(COLLECTION_USER_FEEDBACK).document(doc_id).delete()
+        doc_ref = db.collection(COLLECTION_USER_FEEDBACK).document(doc_id)
+        current = _pref_data(doc_ref)
+        if current.get("preference") == "notify":
+            return True
+        if current.get("restore_notify") is True:
+            current.pop("restore_notify")
+            doc_ref.set({**current, "preference": "notify", "created_at": datetime.utcnow().isoformat()})
+        else:
+            doc_ref.delete()
         logger.info(f"Deleted user preference (Undo Silent): {user_id} now accepts {sender} (type: {type_pattern})")
         return True
     except Exception as e:
@@ -249,82 +290,252 @@ def delete_user_silent_preference(user_id: str, sender: str, subject: Optional[s
         return False
 
 
-def get_user_silent_preferences(user_id: str) -> List[Dict[str, Any]]:
+def made_before(pref: Dict[str, Any], saved_at: Any) -> bool:
+    """지정이 그 시각(메일 기록이 저장된 때)보다 먼저 있었는지. 시각이 없거나 읽을 수 없으면 먼저로 본다."""
+    def utc(t: datetime) -> datetime:
+        return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
+    try:
+        made_at = datetime.fromisoformat(pref["created_at"].replace("Z", "+00:00"))
+        return utc(made_at) <= utc(saved_at)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return True
+
+
+def get_user_preferences(user_id: str) -> List[Dict[str, Any]]:
     """
-    특정 사용자의 모든 '알림 불필요' 선호도 조회.
+    특정 사용자가 지정한 유형 전체 조회 (차단 "silent" + 앞으로도 받기 "notify").
+    조회가 실패하면 예외를 올린다 — 빈 목록으로 넘기면 끈 알림이 가거나, 받기로 한 메일이 '무시'로 굳는다.
     """
     db = _get_firestore_client()
     if db is None:
+        if Config.LEARNING_ENABLED:
+            raise RuntimeError("저장소에 연결하지 못해 직원별 지정을 읽을 수 없음 (저장소 없이 돌리려면 LEARNING_ENABLED=false)")
         return []
     
-    try:
-        query = (db.collection(COLLECTION_USER_FEEDBACK)
-                 .where("user_id", "==", user_id)
-                 .where("preference", "==", "silent"))
-        docs = query.stream()
-        return [doc.to_dict() for doc in docs]
-    except Exception as e:
-        # 복합 인덱스 미생성 시 fallback: user_id만으로 쿼리 후 클라이언트 필터
-        logger.warning(f"Compound query failed (index may be missing), falling back: {e}")
-        try:
-            query = db.collection(COLLECTION_USER_FEEDBACK).where("user_id", "==", user_id)
-            docs = query.stream()
-            return [doc.to_dict() for doc in docs if doc.to_dict().get("preference") == "silent"]
-        except Exception as e2:
-            logger.warning(f"Failed to get user preferences (fallback): {e2}")
-            return []
+    docs = db.collection(COLLECTION_USER_FEEDBACK).where("user_id", "==", user_id).stream()
+    return [doc.to_dict() for doc in docs]
 
 
-def should_silence_for_user(user_id: str, sender: str, subject: str) -> bool:
+# ── 차단 유형 매칭 보조 ─────────────────────────────────────────────
+# 발신자는 get_user_decision에서 이미 '정확히' 비교하므로, 제목 유형끼리 비교할 때
+# 브랜드 접두어([NHN Domain] 등)·와일드카드(*)·형식어(안내/알림/입니다 등)·날짜/번호·
+# 영어 관사·전치사 같은 토큰은 "같은 유형"의 근거가 되지 못한다. 이런 토큰을 겹침 계산에
+# 넣으면 같은 발신자의 다른 종류 메일(예: 기간연장 안내 ↔ 인증번호 안내)까지 차단된다.
+_SILENCE_GENERIC_TOKENS = frozenset({
+    # 한국어 형식어
+    "안내", "알림", "입니다", "드립니다", "합니다", "메일", "고객님", "귀하", "관련",
+    "님", "님이", "님께", "일반",
+    # 영어 관사·전치사·대명사·조동사 (뜻을 가르지 못하는 단어)
+    "re", "fwd", "fw", "a", "an", "the", "to", "of", "in", "on", "for", "and", "or",
+    "is", "are", "was", "were", "be", "been", "your", "you", "we", "our", "us",
+    "this", "that", "it", "its", "with", "from", "by", "at", "as", "has", "have", "had",
+    # 달·요일 이름 ('11월'은 숫자라 이미 버려진다) — 달만 바뀐 정기 메일은 같은 유형
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+    "sept", "oct", "nov", "dec", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+    "월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일",
+})
+# 뜻을 뒤집거나 위험도를 바꾸는 단어 — 두 패턴 중 한쪽에만 있으면 겹침 수와 무관하게 다른 유형.
+# (예: 결제 완료 ↔ 결제 취소, 주문 취소 ↔ 주문 취소 거절, payment received ↔ payment not received)
+_SILENCE_POLARITY_TOKENS = frozenset({
+    "취소", "완료", "실패", "성공", "승인", "거절", "반려", "접수", "요청", "시작", "종료", "해제", "만료", "삭제", "연장", "등록",
+    "환불", "중단", "복구", "정지", "해지", "오류", "장애", "긴급", "불가", "연체", "경고",
+    "not", "no", "never", "failed", "failure", "error", "success", "successful",
+    "cancelled", "canceled", "declined", "rejected", "approved", "locked", "unlocked",
+    "expired", "deleted", "renewed", "refund", "refunded", "urgent", "unable",
+    "suspended", "warning",
+})
+_SILENCE_MAX_PATTERN_LEN = 500                                   # 방어용 입력 길이 상한
+_SILENCE_BRACKET_RE = re.compile(r"\[([^\]]*)\]")               # [접두어] 묶음
+_SILENCE_DOTTED_RE = re.compile(r"[\w-]+(?:\.[\w-]+)+")          # 도메인·주소·점 찍힌 버전/날짜 → 변수
+_SILENCE_TOKEN_RE = re.compile(r"[a-z0-9]+|[^\W\da-z_]+")        # 라틴 글자·숫자 묶음 | 그 외 글자(한글 등) 묶음
+# 형식어 꼬리 (발급안내 → 발급, 반려되었습니다 → 반려)
+_SILENCE_SUFFIX_RE = re.compile(
+    r"(되었습니다|되었어요|됐습니다|됐어요|되었음|하였습니다|했습니다|했어요|입니다|드립니다|합니다|안내)+$")
+_SILENCE_PARTICLE_RE = re.compile(r"(으로|이|가|은|는|을|를|로|의)$")
+
+
+def _silence_tokens(text: str) -> set:
+    """문장 조각에서 의미 키워드 집합을 뽑는다 (대괄호 처리는 _silence_split 에서)."""
+    text = _SILENCE_DOTTED_RE.sub(" ", text.lower())
+    keywords = set()
+    for tok in _SILENCE_TOKEN_RE.findall(text):
+        t = _SILENCE_SUFFIX_RE.sub("", tok)
+        # 한 글자(년/월/일·조사), 숫자만 있는 토큰(날짜·금액·번호), 형식어는 변수로 보고 버린다.
+        # 'S3'·'2FA'·'10월'처럼 글자와 숫자가 섞인 토큰은 구분어일 수 있어 남긴다.
+        if len(t) <= 1 or t.isdigit() or t in _SILENCE_GENERIC_TOKENS:
+            continue
+        # '반려가'·'실패로'처럼 조사가 붙어도 뜻을 뒤집는 단어로 알아본다
+        base = _SILENCE_PARTICLE_RE.sub("", t)
+        keywords.add(base if base in _SILENCE_POLARITY_TOKENS else t)
+    return keywords
+
+
+def _silence_polarity(keywords: set) -> set:
+    """키워드 묶음에서 뜻을 가르는 단어만 뽑는다. '서명완료'처럼 다른 말에 붙은 것도 알아보되,
+    '미승인'·'불승인'처럼 앞 글자가 뜻을 뒤집는 말은 통째로 다른 단어로 본다."""
+    found = set()
+    for kw in keywords:
+        for p in _SILENCE_POLARITY_TOKENS:
+            if kw == p:
+                found.add(p)
+            elif not p.isascii() and kw.endswith(p):
+                found.add(kw if kw[:-len(p)] in ("미", "불", "비") else p)
+    return found
+
+
+def _silence_split(pattern: Optional[str]) -> Tuple[set, set]:
+    """패턴을 (대괄호 안 키워드, 대괄호 밖 키워드)로 나눈다. 문자열이 아니면 빈 집합."""
+    if not isinstance(pattern, str) or not pattern:
+        return set(), set()
+    pattern = pattern[:_SILENCE_MAX_PATTERN_LEN]
+    bracket = set()
+    for inner in _SILENCE_BRACKET_RE.findall(pattern):
+        bracket |= _silence_tokens(inner)
+    body = _silence_tokens(_SILENCE_BRACKET_RE.sub(" ", pattern))
+    return bracket, body
+
+
+def _silence_keywords(pattern: Optional[str]) -> set:
+    """대괄호 접두어를 뺀 의미 키워드 (단독 확인·테스트용)."""
+    return _silence_split(pattern)[1]
+
+
+def _silence_patterns_match(pref_pattern: Optional[str], current_pattern: Optional[str]) -> bool:
+    """차단 규칙 패턴(pref)이 현재 메일 패턴(current)과 같은 유형인지 판단. (비대칭)
+
+    1. 뜻을 뒤집는 단어(_SILENCE_POLARITY_TOKENS)가 한쪽에만 있으면 다른 유형
+    2. 대괄호 접두어: 양쪽에 있으면 공통 부분(브랜드)은 버리고 다른 부분만 키워드로 친다.
+       한쪽에만 있으면 비교할 수 없으므로 버린다.
+    3. 규칙 키워드가 1개면 완전히 같아야, 2개면 둘 다 메일에 있어야,
+       3개 이상이면 3개 이상 겹쳐야 같은 유형 (은행명·달·도메인명처럼 변수 한두 개가 다른
+       긴 제목은 같은 유형으로, 한 단어가 뜻을 가르는 짧은 제목은 다른 유형으로)
+    의미 키워드가 한쪽이라도 없으면 완전 일치 외에는 매칭하지 않는다.
     """
-    사용자의 차단 목록과 현재 메일을 비교하여 차단 여부를 규칙 기반으로 판단.
-    LLM에 의존하지 않고 직접 매칭.
-    
-    Returns:
-        True: 이 사용자에게 알림 보내지 않아야 함
-        False: 정상적으로 알림 보내도 됨
-    """
-    prefs = get_user_silent_preferences(user_id)
-    if not prefs:
+    pref_bracket, pref_kw = _silence_split(pref_pattern)
+    cur_bracket, cur_kw = _silence_split(current_pattern)
+
+    if _silence_polarity(pref_bracket | pref_kw) != _silence_polarity(cur_bracket | cur_kw):
         return False
-    
-    current_pattern = extract_email_type_pattern(subject)
+
+    if pref_bracket and cur_bracket:
+        shared = pref_bracket & cur_bracket
+        pref_kw = pref_kw | (pref_bracket - shared)
+        cur_kw = cur_kw | (cur_bracket - shared)
+
+    if not pref_kw or not cur_kw:
+        return False
+    if len(pref_kw) == 1:
+        return pref_kw == cur_kw
+    if len(pref_kw) == 2:
+        return pref_kw <= cur_kw
+    return len(pref_kw & cur_kw) >= 3
+
+
+# 유형 이름은 30자에서 잘리거나 '정산 신청'처럼 한 이름으로 묶여 결과가 가려진다. 그래서 '나쁜 소식'을
+# 뜻하는 말은 자르기 전 제목에서 어미와 상관없이('반려됨'·'반려처리'·'않았습니다') 따로 찾는다.
+# '정지·중지·오류·연체'는 '정지훈님', '행정지원', '집중지원', '자연체험'에도 들어 있어 뒤에 오는 말까지 본다.
+_BAD_NEWS_RE = re.compile(
+    r"반려(?!견|묘|동물|생활|식물)|거절|거부|보류|실패|취소|불가(?!피|리)|미납|미승인|불승인|미통과|부적격|기각|독촉|않"
+    r"|(?:정지|중지|오류|연체)(?=[^가-힣]|$|[되된될됨됐돼하가를로입중]|안내|예정|처리|통보|조치|상태|발생|알림|기간)"
+    r"|장애(?!인|\s*인식)"
+    r"|denied|declined|reject|fail|paused|overdue|unpaid|suspend|cancel|\bnot\b")
+
+
+def _bad_news(subject: Any) -> set:
+    # 저장된 원제목이 200자에서 잘려 있으므로 같은 길이로 맞춰 비교한다
+    return set(_BAD_NEWS_RE.findall(_nfc(subject[:200]).lower())) if isinstance(subject, str) else set()
+
+
+def _nfc(text: Any) -> Any:
+    """화면에는 같아 보이지만 글자가 풀려(NFD) 저장된 한글을 합쳐서 비교하기 위한 변환."""
+    return unicodedata.normalize("NFC", text) if isinstance(text, str) else text
+
+
+def muted_patterns_for_ai(prefs_by_user: Dict[str, List[Dict[str, Any]]], sender: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    AI 판단에 참고로 보여줄 직원별 차단 목록 — 지금 온 메일과 '같은 발신자'의 차단은 뺀다.
+
+    같은 발신자의 차단이 보이면 AI가 메일 자체를 '안 중요함'으로 판단해 차단하지 않은 동료까지 못 받았다
+    (30일 기록에서 110통이 그 이유로 무시됨). 그 차단은 get_user_decision이 본인에게만 적용한다.
+    반대로 목록을 통째로 빼면 다른 업무 메일의 판단이 엄격해져 알림이 줄어든다(실측 80통 중 6통) → 나머지는 유지.
+    """
+    current = (sender or "").lower().strip()
+    result = {}
+    for uid, prefs in prefs_by_user.items():
+        shown = [p for p in prefs if p.get("preference") == "silent" and str(p.get("sender") or "").lower().strip() != current]
+        if shown:
+            result[uid] = shown
+    return result
+
+
+def get_user_decision(user_id: str, sender: str, subject: str, prefs: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+    """
+    이 사용자가 이런 메일을 어떻게 하라고 지정했는지 규칙으로 판단 (LLM에 의존하지 않음).
+
+    같은 발신자(대소문자 무시)의 지정만 보고, 다음 순서로 정한다:
+      1. 유형이 완전히 같은 지정이 있으면 따른다 (여러 개면 가장 나중에 누른 것)
+      2. 의미 키워드로 같은 유형이면 차단 → 앞으로도 받기 순 (_silence_patterns_match)
+    예외:
+      - 차단할 때 본 제목에는 없던 '나쁜 소식'(반려·실패·취소 등)이 지금 제목에 있으면 그 차단은 적용하지 않는다
+      - '(광고)' 표시 메일에는, 광고 표시가 없던 메일로 지정한 '앞으로도 받기'를 적용하지 않는다
+    지정 하나가 깨진 데이터여도 그것만 건너뛰고(알림 쪽으로 실패) 나머지는 계속 본다.
+    prefs를 넘기면 저장소를 다시 읽지 않는다.
+
+    Returns:
+        "silent": 이 사용자에게 보내지 않는다 (직원이 차단)
+        "notify": 앞으로도 받기로 지정한 유형 (관리자가 [알림 전송])
+        None: 지정 없음
+    """
+    if prefs is None:
+        prefs = get_user_preferences(user_id)
+    if not prefs:
+        return None
+
+    # 저장된 유형은 '저장 당시 글자 형태' 그대로 추출한 것이라, 원래 형태와 합친 형태를 모두 비교한다
+    current_patterns = {_nfc(extract_email_type_pattern(s)) for s in (subject, _nfc(subject))}
     current_sender = (sender or "").lower().strip()
-    
+
+    bad_news, ad_labeled = _bad_news(subject), is_ad_labeled(subject)
+
+    exact, similar = [], set()
     for pref in prefs:
-        pref_sender = (pref.get("sender") or "").lower().strip()
-        pref_pattern = pref.get("subject_pattern")
-        
-        # 발신자가 다르면 스킵
-        if pref_sender != current_sender:
+        try:
+            if (pref.get("sender") or "").lower().strip() != current_sender:
+                continue
+            preference = pref.get("preference")
+            pref_pattern = _nfc(pref.get("subject_pattern"))
+            # 유형이 비어 있는 옛 데이터는 건너뛴다 (적용하면 그 발신자의 모든 메일이 막힘)
+            if preference not in ("silent", "notify") or not pref_pattern:
+                continue
+            original = pref.get("original_subject")
+            if preference == "silent" and original and bad_news - _bad_news(original):
+                continue
+            if preference == "notify" and ad_labeled and not is_ad_labeled(original):
+                continue
+            if pref_pattern in current_patterns:
+                exact.append((str(pref.get("created_at") or ""), preference == "silent", preference))
+                continue
+            # 예: "도메인 기간연장 안내" vs "[NHN Domain] 도메인 기간연장 안내" → 같은 유형
+            #     "[NHN Domain] 도메인 기간연장 안내" vs "[NHN Domain] * 메일 인증번호 안내" → 다른 유형
+            if any(_silence_patterns_match(pref_pattern, c) for c in current_patterns):
+                similar.add(preference)
+        except Exception as e:
+            logger.warning(f"[PREF] User {user_id}: skipping malformed preference {pref!r}: {e}")
             continue
-        
-        # subject_pattern이 null인 경우 (이전 코드로 저장된 데이터)
-        # → 규칙 기반으로는 판단 불가, LLM에 위임 (skip)
-        # 주의: 여기서 return True 하면 해당 발신자의 모든 메일이 차단됨
-        if not pref_pattern:
-            logger.info(f"[SILENCE] User {user_id}: skipping legacy null pattern for {sender} (delegating to LLM)")
-            continue
-        
-        # 유형 패턴 매칭
-        if pref_pattern == current_pattern:
-            logger.info(f"[SILENCE] User {user_id}: exact pattern match '{current_pattern}' for {sender}")
-            return True
-        
-        # 부분 매칭 (패턴의 핵심 키워드가 현재 패턴에 포함되는지)
-        # 예: "도메인 기간연장 안내" vs "[NHN Domain] 도메인 기간연장 안내"
-        pref_keywords = set(pref_pattern.replace("[", "").replace("]", "").split())
-        current_keywords = set(current_pattern.replace("[", "").replace("]", "").split())
-        
-        # 핵심 키워드 겹침으로 같은 유형 판단
-        # 짧은 패턴(2~3단어)도 매칭되도록: 양쪽 모두 2단어 이상이면 2개 겹침으로 충분
-        overlap = pref_keywords & current_keywords
-        min_overlap = 2 if min(len(pref_keywords), len(current_keywords)) <= 3 else 3
-        if len(overlap) >= min_overlap and len(overlap) >= 2:
-            logger.info(f"[SILENCE] User {user_id}: keyword overlap match ({overlap}, threshold={min_overlap}) for {sender}")
-            return True
-    
-    return False
+
+    if exact:
+        preference = max(exact)[2]
+        logger.info(f"[PREF] User {user_id}: {preference} — exact type for {sender}")
+        return preference
+    for preference in ("silent", "notify"):
+        if preference in similar:
+            logger.info(f"[PREF] User {user_id}: {preference} — similar type for {sender}")
+            return preference
+    return None
+
+
 def save_email_event_snapshot(
     email_id: str,
     subject: str,
@@ -350,9 +561,11 @@ def save_email_event_snapshot(
     llm_output_tokens: Optional[int] = None,
     llm_cache_read_tokens: Optional[int] = None,
     llm_cache_write_tokens: Optional[int] = None,
+    muted_only: bool = False,
 ) -> bool:
     """
     메일 처리 결과를 Firestore에 스냅샷으로 저장.
+    muted_only: 받는 사람이 모두 직접 차단한 유형이라 중요도를 판단하지 않고 '무시'로 적은 기록
     
     Returns:
         bool: 저장 성공 여부
@@ -390,6 +603,8 @@ def save_email_event_snapshot(
             "llm_cache_read_tokens": llm_cache_read_tokens,
             "llm_cache_write_tokens": llm_cache_write_tokens,
         }
+        if muted_only:
+            doc_data["muted_only"] = True
         doc_ref.set(doc_data)
         logger.debug(f"Saved email event snapshot: {email_id}")
         return True

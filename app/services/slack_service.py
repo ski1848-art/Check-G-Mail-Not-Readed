@@ -135,13 +135,26 @@ class SlackService:
         Send notification to multiple Slack targets (users/channels).
         Returns True if all notifications succeed.
         """
+        return bool(targets) and len(self.deliver(targets, event, analysis)) == len(targets)
+
+    def deliver(
+        self,
+        targets: List[NotificationTarget],
+        event: GmailEvent,
+        analysis: AnalysisResult
+    ) -> List[NotificationTarget]:
+        """
+        대상마다 따로 보내고, 실제로 받은 대상만 돌려준다.
+        호출자는 받은 대상만 '보냄'으로 기록해야 한다 — 한 명이 실패했다고 전원을 미전송으로 두면
+        이미 받은 동료에게 같은 알림이 다음 배치마다 또 간다.
+        """
         if not self.client:
             logger.warning(f"Slack client not initialized. Skipping notification for {event.message_id}")
-            return False
+            return []
 
         blocks = self._build_blocks(event, analysis)
         fallback_text = self._build_fallback_text(event, analysis)
-        all_success = True
+        delivered = []
 
         for target in targets:
             try:
@@ -168,15 +181,18 @@ class SlackService:
                         unfurl_links=False
                     )
                     logger.info(f"Sent DM to user: {target.target_id}")
-                    
+
+                else:
+                    logger.error(f"Unknown target type: {target.target_type} ({target.target_id})")
+                    continue
+                delivered.append(target)
+
             except SlackApiError as e:
                 logger.error(f"Failed to send notification to {target.target_id}: {e.response['error']}")
-                all_success = False
             except Exception as e:
                 logger.error(f"Unexpected error sending to {target.target_id}: {e}")
-                all_success = False
 
-        return all_success
+        return delivered
 
     def send_cost_alert_dm(
         self,

@@ -5,17 +5,17 @@
  * 사용자 생성/수정/삭제, 설정 변경, 수동 알림 전송/차단 등 모든 관리 작업이 기록됨.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 
 // Force dynamic rendering
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const db = getDb();
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  const db = getDb();
   try {
     const snapshot = await db.collection("audit_logs")
       .orderBy("created_at", "desc")

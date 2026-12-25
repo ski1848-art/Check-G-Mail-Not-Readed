@@ -65,9 +65,9 @@ class TestBodyOnlyForSummary:
         captured = {}
         orig = svc._build_user_prompt
 
-        def spy(event, upm=None, include_body=True):
+        def spy(event, muted=None, include_body=True):
             captured["include_body"] = include_body
-            return orig(event, upm, include_body)
+            return orig(event, muted, include_body)
 
         monkeypatch.setattr(svc, "_build_user_prompt", spy)
         svc.analyze_email(_make_event())
@@ -88,7 +88,7 @@ class TestClassifierBodyGating:
         monkeypatch.setattr(clf, "_get_filter_config", lambda: dict(_FIXED_CONFIG))
         monkeypatch.setattr(
             clf.llm_service, "analyze_email",
-            lambda event, upm=None: AnalysisResult(
+            lambda event, *a, **k: AnalysisResult(
                 score=score, category=category, reason="mock", source=AnalysisSource.LLM,
             ),
         )

@@ -10,11 +10,11 @@ llm_service.py - AI(LLM) 이메일 분석 서비스
 
 [프롬프트 구조]
   - System: "이메일 분류 AI. JSON만 반환. notify/silent 판단 기준 설명"
-  - User: 메일 제목/발신자/수신자/스니펫 + 사용자별 차단 패턴(MUTED PATTERNS)
+  - User: 메일 제목/발신자/수신자/스니펫 + 직원별 차단 목록(MUTED PATTERNS, 같은 발신자 것은 제외)
 
 [응답 형식]
   {"score": 0.0~1.0, "category": "notify"|"silent", "reason": "한국어",
-   "summary": "한국어 3줄 요약", "user_overrides": {"U12345": "silent"}}
+   "summary": "한국어 3줄 요약"}
 """
 import json
 import math
@@ -108,11 +108,22 @@ class LLMService:
 
     # ─── 공개 API ────────────────────────────────────────────
 
-    def analyze_email(self, event, user_preferences_map=None):
+    def analyze_email(self, event, muted_patterns=None, noreply_kind: Optional[str] = None):
+        """중요도 판단.
+
+        muted_patterns: 직원별 차단 목록(learning_store.muted_patterns_for_ai 결과)
+        noreply_kind: 발신 전용 주소로 온 메일의 업무 종류(있으면 AI에게 참고로 알림)
+        """
         sp = self._build_system_prompt()
         # 중요도 '판단'은 본문 없이(제목/발신자/스니펫) 수행 — 비용 절감.
         # 본문은 알림 대상(NOTIFY)으로 정해진 메일의 요약에만 사용한다(summarize_email).
-        up = self._build_user_prompt(event, user_preferences_map, include_body=False)
+        up = self._build_user_prompt(event, muted_patterns, include_body=False)
+        if noreply_kind:
+            up += (
+                f"\n\n### 참고\n발신 전용 주소에서 온 '{noreply_kind}' 종류의 메일입니다. "
+                "자동 발송이라는 이유만으로 silent로 하지 마세요. 우리 회사의 돈·계약·계정·서비스에 실제로 일어난 일이거나 "
+                "기한 안에 사람이 처리해야 하면 notify, 홍보·기능 소개·일반 공지면 silent입니다."
+            )
         return self._call_llm(sp, up, max_tokens=512, use_cache=True)
 
     def summarize_email(self, event) -> tuple:
@@ -344,15 +355,13 @@ class LLMService:
         _score = float(p.get("score"))
         if not math.isfinite(_score) or not 0.0 <= _score <= 1.0:
             raise ValueError(f"invalid score: {_score!r}")
-        if not isinstance(p.get("user_overrides", {}), dict):
-            raise ValueError("user_overrides must be an object")
         cat=ImportanceCategory.NOTIFY if p.get("category","silent").lower() in ["critical","important","normal","notify"] else ImportanceCategory.SILENT
         summary = p.get("summary")
         if summary is not None:
             summary = summary.strip() if isinstance(summary, str) else summary
             if not summary or len(summary) < 10:
                 summary = None
-        return AnalysisResult(score=float(p.get("score",0.0)),category=cat,reason=p.get("reason",""),summary=summary,source=AnalysisSource.LLM,raw_data={"user_overrides":p.get("user_overrides",{})})
+        return AnalysisResult(score=float(p.get("score",0.0)),category=cat,reason=p.get("reason",""),summary=summary,source=AnalysisSource.LLM)
 
     def _extract_usage(self, r):
         u=getattr(r,"usage",None)
@@ -377,6 +386,7 @@ class LLMService:
             "## 응답 형식 (JSON)\n"
             '{"score": float(0.0~1.0), "category": "notify"|"silent", '
             '"reason": "한국어로 분류 사유 작성", '
+            # user_overrides는 더 이상 쓰지 않지만 문구를 지우면 판단이 달라져(2026-12-25 실측: 100통 중 6통) 그대로 둔다
             '"summary": "한국어로 핵심 요약 작성", '
             '"user_overrides": {}}\n\n'
             "## 분류 기준\n"
@@ -395,7 +405,7 @@ class LLMService:
             '"• 월간 매출 보고서 검토 요청\\n• 전월 대비 15% 증가 확인 필요\\n• 금주 금요일까지 피드백 요청"'
         )
 
-    def _build_user_prompt(self, event, upm=None, include_body=True):
+    def _build_user_prompt(self, event, muted_patterns=None, include_body=True):
         sn = event.raw_data.get('snippet','N/A') if event.raw_data else 'N/A'
         p = f"Subject: {event.subject or ''}\nSender: {event.sender}\nRecipients: {', '.join(event.recipients)}\nOwner: {event.owner}\nEventType: {event.event_type}\nSnippet: {sn}"
         # 본문은 본문이 꼭 필요한 경우(요약 등, include_body=True)에만 포함.
@@ -406,9 +416,9 @@ class LLMService:
             if len(body) > max_chars:
                 body = body[:max_chars]
             p += f"\nBody: {body}"
-        if upm:
+        if muted_patterns:
             p += "\n\n### MUTED PATTERNS\n"
-            for uid, prefs in upm.items():
+            for uid, prefs in muted_patterns.items():
                 for pr in prefs:
                     p += f"- User:{uid} Sender:{pr.get('sender')} Type:{pr.get('subject_pattern','N/A')}\n"
         return p

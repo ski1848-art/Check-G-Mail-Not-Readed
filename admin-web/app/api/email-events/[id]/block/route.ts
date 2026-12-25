@@ -10,7 +10,7 @@
  *   3. audit_logs에 MANUAL_NOTIFICATION_BLOCK 기록
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 import { FLASK_SERVICE_URL } from "@/lib/constants";
 import { backendHeaders } from "@/lib/backend";
@@ -19,7 +19,7 @@ export async function POST(
   req: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const email_id = params.id;

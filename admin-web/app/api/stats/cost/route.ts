@@ -20,7 +20,7 @@
  *   - dailyBreakdown: 일별 호출 수/비용 (차트용)
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
+import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
 const PRICING = {
   input: parseFloat(process.env.LLM_PRICE_INPUT_PER_1M || "1.10"),
@@ -43,7 +43,7 @@ interface DailyStats {
 }
 
 export async function GET(req: NextRequest) {
-  const session = await getServerSession();
+  const session = await getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const db = getDb();
