@@ -65,19 +65,21 @@ def keyword_in_subject(keyword: str, subject: Optional[str]) -> bool:
 
 # ── 인증번호 ─────────────────────────────────────────────
 # '인증번호가 없이 로그인', '인증번호 서비스 도입 제안', '보안 코드 리뷰 세미나'는 번호를 담은 메일이 아니다
-_NOT_A_CODE = (r"(?!\s*[은는이가를]?\s*(?:(?:필요\s*)?(?:없이|없는)|서비스|솔루션|도입|단가|리뷰|세미나|api|발송\s*(?:api|서비스|대행)))")
+_NOT_A_CODE = (r"(?!\s*[은는이가를]?\s*(?:(?:필요\s*)?(?:없이|없는)|(?:(?:문자|sms|알림톡|발송|전송)\s*){0,3}"
+               r"(?:서비스|솔루션|플랫폼|대행|도입|연동|단가|비용|요금|리뷰|세미나|api)))")
 # 'Your discount code is SAVE20' 같은 할인 코드 제외
 _NO_PROMO = r"(?:(?!\b(?:discount|promo|promotion|coupon|voucher|gift|off|referral)\b).){0,30}"
+_CODE_VALUE = r"(?:[a-z]{1,3}-)?\d[a-z0-9-]{3,}"
 _VERIFICATION_RE = re.compile(
     r"(?<!kc)(?<!kc[ -])인증\s*(?:번호|코드)" + _NOT_A_CODE + r"|(?:확인|보안)\s*코드" + _NOT_A_CODE +
     r"|(verification|confirmation|security|authentication|two-factor|2fa|sign[- ]?in|log[- ]?in) code"
-    r"(?! ?(scan|review|quality|analysis|sample|example))"
+    r"(?! ?(scan|review|quality|analysis|sample|example|solution|service|platform|training|webinar|api))"
     r"|one-?time (code|password|passcode|pin)\b"
     r"|\botp\s*([:：]|is\s*\d)"
-    # '123456 is your Instagram code' / 'Your ChatGPT code is 123456' — 번호가 있어야 인정
-    # ('Is your code secure?', '2027 is your year! Use code …' 같은 홍보 제목과 구분)
-    r"|\b(?!20\d\d is)(?=[a-z0-9-]*\d)[a-z0-9-]{4,} is your\b" + _NO_PROMO + r"\bcode\b"
-    r"|\byour\b" + _NO_PROMO + r"\bcode is:? (?=[a-z0-9-]*\d)[a-z0-9-]{4,}"
+    # '123456 is your Instagram code' / 'Your Google code is G-123456' — 숫자로 된 번호가 있어야 인정
+    # ('Is your code secure?', '2027 is your year! Use code …', 'Your code is SAVE20' 같은 홍보 제목과 구분)
+    r"|\b(?!20\d\d is)" + _CODE_VALUE + r" is your\b" + _NO_PROMO + r"\bcode\b"
+    r"|\byour\b" + _NO_PROMO + r"\bcode is:? " + _CODE_VALUE +
     r"|^verify your identity$"
     r"|認証(コード|番号)|確認コード"
 )
@@ -116,8 +118,9 @@ _PROMO_CONTEXT_RE = re.compile(
     r"방법|비결|가이드|노하우|소개|자동화|줄이는|웨비나|세미나|이벤트|출시|무료|혜택|\btips?\b|how to|webinar|\bguide\b")
 # 실제로 일어난 일을 알리는 문구면 홍보 단어가 있어도 바로 알린다 ('한국자동화로부터 세금계산서가 발행되었습니다')
 _REAL_EVENT_RE = re.compile(
-    r"계산서.{0,12}(발행\s*(되|됐|완료|하였|했)|도착|수신|승인\s*요청)|견적\s*요청(이|가)"
-    r"|(발송|전송|결제|배송|지급|이체|정산)\s*실패\s*안내|production deployment failed|run failed: deploy to production")
+    r"계산서.{0,12}((발행|발급)\s*(되|됐|완료|하였|했)|(도착|수신)\s*(되|됐|완료|하였|했|안내)|승인\s*요청)|견적\s*요청(이|가)"
+    r"|(발송|전송|결제|승인|입금|출금|이체|송금|지급|환불|충전|정산|배송)\s*실패\s*안내\s*($|입니다|드립니다|및|[^\w\s])"
+    r"|production deployment failed|run failed: deploy to production")
 
 
 def classify_noreply(subject: Optional[str]) -> Optional[Tuple[str, str]]:

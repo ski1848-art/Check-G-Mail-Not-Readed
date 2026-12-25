@@ -220,7 +220,7 @@ def trigger_notification():
         target_ids = data.get('target_ids', [])
         learn = data.get('learn', True)
 
-        from app.services.learning_store import get_email_event, save_user_notify_preference
+        from app.services.learning_store import get_email_event, save_user_notify_preferences
         event_dict = get_email_event(email_id)
         if not event_dict: return jsonify({"status": "error", "message": "Event not found"}), 404
 
@@ -257,7 +257,7 @@ def trigger_notification():
         # 보내기 전에 저장한다 — 보낸 뒤 저장이 실패하면 다시 눌러야 하는데, 그러면 같은 알림이 또 간다.
         if learn:
             users = [tid for tid in target_ids if tid.startswith('U')]
-            if not all([save_user_notify_preference(user_id=tid, sender=event.sender, subject=event.subject) for tid in users]):
+            if users and not save_user_notify_preferences(users, event.sender, event.subject):
                 return jsonify({"status": "error", "message": "'앞으로도 알리기'를 저장하지 못해 아직 보내지 않았습니다. 잠시 뒤 다시 눌러 주세요."}), 500
 
         # 2. 전송. 이미 받은 사람은 뺀다 (오래된 화면에서 다시 눌러도 같은 알림이 두 번 가지 않게).
@@ -399,6 +399,7 @@ def process_single_event(event) -> ProcessedResult:
         not_muted_then = any(decisions.get(t.target_id) != "silent" and decisions.get(t.target_id) == then.get(t.target_id) for t in targets)
         if wanted_then or (existing_event.get("muted_only") and not_muted_then):
             existing_event = None
+            wanted = wanted_then  # 다른 이유로 다시 판단하더라도, 나중에 생긴 '받기'가 섞여 지나간 메일이 쏟아지지 않게
 
     if existing_event:
         # 이미 처리된 메일 → 기존 분석 결과 재사용, LLM 호출 스킵

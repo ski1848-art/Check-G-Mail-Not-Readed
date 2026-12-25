@@ -374,7 +374,7 @@ class TestRoutes:
             "timestamp": datetime.now(), "summary": None, "reason": "r",
         })
         monkeypatch.setattr(ls, "_get_firestore_client", lambda: None)
-        monkeypatch.setattr(ls, "save_user_notify_preference", lambda **k: True)
+        monkeypatch.setattr(ls, "save_user_notify_preferences", lambda *a: True)
         monkeypatch.setattr(main.slack_service, "deliver", lambda t, e, a: list(t))
         marked = []
         monkeypatch.setattr(main.state_store, "mark_processed", lambda mid, tid, **k: marked.append(mid))

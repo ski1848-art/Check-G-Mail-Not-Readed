@@ -82,9 +82,9 @@ export async function DELETE(
 
     // 삭제와 감사 기록을 한 번에 처리(한쪽만 성공해 '해제됐는데 실패로 보이는' 상태 방지)
     const batch = db.batch();
-    if (data.restore_notify === true) {
+    if (data.notify_since) {
       // 관리자가 '앞으로도 받기'로 지정했던 유형 → 지우지 않고 그 지정으로 되돌린다 (learning_store.py와 같은 기준)
-      batch.update(ref, { preference: "notify", restore_notify: false, created_at: new Date().toISOString() });
+      batch.update(ref, { preference: "notify", created_at: new Date().toISOString() });
     } else {
       batch.delete(ref);
     }

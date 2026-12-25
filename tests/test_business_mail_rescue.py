@@ -8,7 +8,7 @@
   7. 한 통·한 명의 오류가 번짐          8. [알림 전송]의 '앞으로도'가 한 통만 보냄
 """
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -267,6 +267,27 @@ class _FakeDb:
     def stream(self):
         return [_FakeDoc(self.store, k) for k, v in list(self.store.items()) if v["user_id"] == self.uid]
 
+    def batch(self):
+        return _FakeBatch()
+
+
+class _FakeBatch:
+    """commit 전에는 아무것도 저장되지 않는다."""
+
+    def __init__(self):
+        self.ops = []
+
+    def set(self, ref, data):
+        self.ops.append((ref, data))
+
+    def commit(self):
+        for ref, data in self.ops:
+            ref.set(data)
+
+
+def _keep(uid, sender, subject):
+    return ls.save_user_notify_preferences([uid], sender, subject)
+
 
 @pytest.fixture
 def db(monkeypatch):
@@ -277,7 +298,7 @@ def db(monkeypatch):
 
 def test_notify_and_block_overwrite_each_other(db):
     assert ls.save_user_silent_preference("U1", "a@x.com", "주간 보고")
-    assert ls.save_user_notify_preference("U1", "a@x.com", "주간 보고")
+    assert _keep("U1", "a@x.com", "주간 보고")
     assert [d["preference"] for d in db.store.values()] == ["notify"]
     assert ls.save_user_silent_preference("U1", "a@x.com", "주간 보고")
     assert [d["preference"] for d in db.store.values()] == ["silent"]
@@ -286,7 +307,7 @@ def test_notify_and_block_overwrite_each_other(db):
 def test_saved_notify_is_read_back_and_survives_block_then_unblock(db):
     args = ("U1", "no-reply@toss.com", "정산액을 안내해드려요.")
     assert ls.get_user_decision(*args) is None
-    ls.save_user_notify_preference(*args)
+    _keep(*args)
     assert ls.get_user_decision(*args) == "notify"
     assert ls.get_user_decision("U2", *args[1:]) is None
     ls.delete_user_silent_preference(*args)          # 예전 메시지에 남은 [다시 알림 받기]
@@ -331,6 +352,10 @@ def _blocked(blocked):
     # 어미가 붙은 형태
     ("상품 심사 결과 안내", "상품 심사 결과 반려됨"), ("상품 심사 결과 안내", "상품 심사 결과 반려처리되었습니다"),
     ("[카카오] 권한 신청 검수 승인됨", "[카카오] 권한 신청 검수 반려됨"),
+    ("고객님, 웹호스팅 서비스 안내 메일입니다.", "고객님의 웹호스팅 서비스 이용이 중지됩니다."),
+    ("고객님, 웹호스팅 서비스 안내 메일입니다.", "고객님의 웹호스팅 서비스 이용을 중지합니다"),
+    ("고객님, 웹호스팅 서비스 안내 메일입니다.", "고객님의 웹호스팅 서비스 이용이 정지됩니다."),
+    ("월간 청구 금액 납부 안내", "월간 청구 금액 연체료 안내"), ("월간 청구 금액 납부 안내", nfd("월간 청구 금액 연체료 안내")),
     # 뜻이 뒤집히는 다른 말
     ("광고 소재 심사 통과 안내", "광고 소재 심사 미통과 안내"), ("서비스 이용 현황 안내", "서비스 이용 정지 안내"),
     ("서비스 이용 현황 안내", "서비스 이용이 정지되었습니다 현황 안내"), ("서버 점검 상태 보고", "서버 점검 상태 보고: 오류 발생"),
@@ -351,6 +376,7 @@ def test_bad_news_always_gets_through_a_block(blocked, mail):
     ("[지원안내]홍길동님이 '리워드앱 서비스' 공고에 지원했습니다.", "[지원안내]정지훈님이 '리워드앱 서비스' 공고에 지원했습니다."),
     ("[지원안내]홍길동님이 '리워드앱 서비스' 공고에 지원했습니다.", "[지원안내]김하늘님이 '경영/행정지원' 공고에 지원했습니다."),
     ("농장 프로그램 신청 결과 안내", "농장 자연체험 프로그램 신청 결과 안내"), ("반려식물 특가 소식", "반려식물 특가 소식"),
+    ("[부동산] 이번 주 분양 현장 안내", "[부동산] 이번 주 분양 예정지 현장 안내"), ("주간 여행지 추천 소식", "주간 여행지 추천 소식 - 객실패키지"),
     ("[쇼핑몰] 주문 취소 안내", "[쇼핑몰] 주문 취소 안내"), ("반려동물 용품 소식", "반려동물 용품 소식"),
 ])
 def test_periodic_mail_stays_blocked(blocked, mail):
@@ -518,7 +544,7 @@ def test_trigger_learns_and_marks_only_delivered(flow, monkeypatch):
     flow.fail = {"U2"}
     learned = []
     monkeypatch.setattr(ls, "_get_firestore_client", lambda: None)
-    monkeypatch.setattr(ls, "save_user_notify_preference", lambda **k: learned.append(k["user_id"]) or True)
+    monkeypatch.setattr(ls, "save_user_notify_preferences", lambda users, *a: learned.extend(users) or True)
     r = flow.main.app.test_client().post("/trigger-notification", json={"email_id": "x", "target_ids": ["U1", "U2"]},
                                          headers={"X-Internal-Key": "k"})
     assert r.status_code == 200 and r.get_json()["sent"] == 1 and r.get_json()["failed"] == 1
@@ -532,7 +558,7 @@ def _trigger(flow, monkeypatch, save_ok=True, db_client=None):
     flow.existing = {"email_id": "<m@x>", "subject": "주간 보고", "from_email": "a@x.com", "to_email": "o@x.com",
                      "timestamp": datetime(2026, 12, 25), "summary": None, "reason": "r"}
     monkeypatch.setattr(ls, "_get_firestore_client", lambda: db_client)
-    monkeypatch.setattr(ls, "save_user_notify_preference", lambda **k: save_ok)
+    monkeypatch.setattr(ls, "save_user_notify_preferences", lambda *a: save_ok)
     return flow.main.app.test_client().post("/trigger-notification", json={"email_id": "x", "target_ids": ["U1"]},
                                             headers={"X-Internal-Key": "k"})
 
@@ -582,6 +608,76 @@ def test_keep_notifying_does_not_flush_old_mail(flow, pressed_at, muted_only):
     assert flow.sent == ["U1"]
 
 
+def _live(flow, db, monkeypatch):
+    """지정 저장·조회와 메일 기록까지 실제 함수로 이어 돌린다. 시각은 한 걸음씩 흐른다."""
+    clock = [datetime(2026, 12, 25, 1)]
+
+    class Clock(datetime):
+        @classmethod
+        def utcnow(cls):
+            clock[0] += timedelta(minutes=1)
+            return clock[0]
+    monkeypatch.setattr(ls, "datetime", Clock)
+    monkeypatch.setattr(ls, "get_user_preferences", lambda uid: [d.to_dict() for d in db.where("user_id", "==", uid).stream()])
+    records = {}
+    monkeypatch.setattr(ls, "get_email_event", lambda mid: records.get(mid))
+    monkeypatch.setattr(ls, "save_email_event_snapshot", lambda **k: records.__setitem__(
+        k["email_id"], {**k, "created_at": Clock.utcnow().replace(tzinfo=timezone.utc)}) or True)
+
+    def batch(mails):
+        flow.sent.clear()
+        for mid, subject in mails:
+            ev = _event(subject, sender="a@x.com")
+            ev.message_id = mid
+            flow.main.process_single_event(ev)
+        return sorted(flow.sent)
+    return batch
+
+
+def test_mail_that_came_while_briefly_blocked_is_not_lost(flow, db, monkeypatch):
+    batch = _live(flow, db, monkeypatch)
+    flow.users, args = ["U1"], ("U1", "a@x.com", "주간 매출 보고")
+    _keep(*args)
+    ls.save_user_silent_preference(*args)              # 실수로 [이런 알림 차단]
+    assert batch([("<m1>", args[2])]) == []
+    ls.delete_user_silent_preference(*args)            # [다시 알림 받기]
+    assert batch([("<m1>", args[2])]) == ["U1"]
+
+
+def test_later_keep_notifying_does_not_leak_into_rejudged_mail(flow, db, monkeypatch):
+    batch = _live(flow, db, monkeypatch)
+    flow.category = SILENT
+    mails = [(f"<m{n}>", f"[NHN Domain] shop{n}.co.kr 도메인명 기간연장 안내") for n in range(5)]
+    for uid in flow.users:
+        ls.save_user_silent_preference(uid, "a@x.com", mails[0][1])
+    assert batch(mails) == [] and flow.classified == []
+    _keep("U1", "a@x.com", mails[0][1])                # 다른 메일에서 [알림 전송]
+    assert batch(mails) == []
+    ls.delete_user_silent_preference("U2", "a@x.com", mails[0][1])
+    assert batch(mails) == [], "U2의 해제로 AI가 다시 보되, U1의 나중 지정이 지나간 메일을 살리면 안 된다"
+    assert len(flow.classified) == 5 and flow.forced == []
+
+
+def test_pressing_again_keeps_the_first_designated_time(db):
+    args = ("U1", "a@x.com", "주간 보고")
+    _keep(*args)
+    first = next(iter(db.store.values()))["notify_since"]
+    _keep(*args)
+    assert next(iter(db.store.values()))["notify_since"] == first
+
+
+def test_keep_notifying_is_saved_for_everyone_or_no_one(db, monkeypatch):
+    real = ls._preference_doc
+
+    def second_fails(d, uid, *a, **k):
+        if uid == "U2":
+            raise RuntimeError("503")
+        return real(d, uid, *a, **k)
+    monkeypatch.setattr(ls, "_preference_doc", second_fails)
+    assert ls.save_user_notify_preferences(["U1", "U2"], "a@x.com", "주간 보고") is False
+    assert db.store == {}
+
+
 @pytest.mark.parametrize("pref,saved_at", [
     ({}, datetime(2026, 1, 1)), ({"created_at": None}, datetime(2026, 1, 1)), ({"created_at": "언젠가"}, datetime(2026, 1, 1)),
     ({"created_at": 123}, datetime(2026, 1, 1)), ({"created_at": "2030-01-01T00:00:00"}, None),
@@ -594,13 +690,13 @@ def test_admin_block_corrects_a_mistaken_keep_notifying(flow, db, monkeypatch):
     from app.config import Config
     monkeypatch.setattr(Config, "INTERNAL_API_KEY", "k")
     args = ("U1", "news@x.com", "주간 소식")
-    ls.save_user_notify_preference(*args)
-    ls.save_user_silent_preference(*args)                      # 직원이 차단했던 표시(restore_notify)까지 지워져야 한다
+    _keep(*args)
+    ls.save_user_silent_preference(*args)                      # 직원이 차단했던 표시(notify_since)까지 지워져야 한다
     flow.existing = {"email_id": "<m@x>", "subject": args[2], "from_email": args[1], "slack_targets": ["U1"]}
     monkeypatch.setattr(_FakeDoc, "update", lambda self, d: None, raising=False)
     r = flow.main.app.test_client().post("/block-notification", json={"email_id": "x"}, headers={"X-Internal-Key": "k"})
     assert r.status_code == 200
-    assert [(d["preference"], "restore_notify" in d) for d in db.store.values()] == [("silent", False)]
+    assert [(d["preference"], "notify_since" in d) for d in db.store.values()] == [("silent", False)]
     ls.delete_user_silent_preference(*args)
     assert db.store == {}, "차단을 풀면 '받기'가 아니라 지정 없음으로 돌아간다"
 
@@ -619,10 +715,17 @@ def test_preferences_never_look_empty_when_storage_is_down(db, monkeypatch):
 @pytest.mark.parametrize("title", [
     "주식회사 한국자동화(으)로 부터 세금계산서가 발행 되었습니다.", "(주)비비드이벤트(으)로부터 전자세금계산서가 도착했습니다",
     "[채용 지원] 홍길동 · 이벤트 기획자", "[채용 지원] 김민수 · 마케팅 자동화 담당", "Production deployment failed for brand-guide",
+    "(주)비비드이벤트로부터 전자세금계산서가 발급되었습니다", "출금 실패 안내 및 재시도 방법",
     "세미나실 대관 견적 요청이 접수됐어요.", "쿠폰 발송 실패 안내 및 재발송 방법", "제로페이 결제에 실패했습니다", "견적 요청하신 건 답변드립니다",
 ])
 def test_real_event_is_notified_even_with_promo_like_words(title):
     assert bm.classify_noreply(title)[0] == bm.NOTIFY
+
+
+@pytest.mark.parametrize("title", ["세금계산서 수신 자동화 웨비나", "세금계산서 도착 전 꼭 확인할 절세 가이드",
+                                     "결제 실패 안내 메시지 작성 가이드", "배송 실패 안내 자동화 솔루션 출시"])
+def test_promotion_about_the_topic_goes_to_ai(title):
+    assert bm.classify_noreply(title)[0] == bm.ASK_AI
 
 
 @pytest.mark.parametrize("title", ["연봉 계산서비스 오픈", "견적 요청하고 스타벅스 쿠폰 받으세요", "배송 실패 제로! 풀필먼트 서비스 오픈", "결제 실패율을 낮춰보세요"])
@@ -633,7 +736,9 @@ def test_look_alike_words_stay_ignored(title):
 @pytest.mark.parametrize("title", [
     "2027 is your year! Use code NEWYEAR", "Your discount code is SAVE20", "Your coupon code is WELCOME10", "Your 20% off code is: HOLIDAY20",
     "SMS 인증번호 서비스 도입 제안", "보안 코드 리뷰 세미나", "인증번호가 없이 로그인하는 방법", "인증번호는 필요 없이 로그인", "KC-인증번호 발급 안내",
-    "(광고) 인증번호 안내",
+    "(광고) 인증번호 안내", "인증번호 문자 서비스 도입 제안", "인증번호 발송 솔루션 소개", "SMS 인증번호 발송 단가 인하 안내",
+    "인증번호 SMS API 연동 안내", "인증번호 알림톡 발송 서비스", "Your Black Friday code is BF2026", "Your exclusive code is VIP20",
+    "SAVE20 is your code", "Your code is SAVE20", "Special offer: security code solution launch",
 ])
 def test_code_like_promotions_are_not_verification_codes(title):
     assert not bm.is_verification_code(title)

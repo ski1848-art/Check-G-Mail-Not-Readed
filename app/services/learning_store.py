@@ -206,18 +206,66 @@ def save_user_silent_preference(user_id: str, sender: str, subject: Optional[str
     return _save_user_preference(user_id, sender, subject, "silent", keep_notify)
 
 
-def save_user_notify_preference(user_id: str, sender: str, subject: Optional[str] = None) -> bool:
+def save_user_notify_preferences(user_ids: List[str], sender: str, subject: Optional[str] = None) -> bool:
     """
-    관리자가 [알림 전송]으로 '앞으로도 받기'를 지정했음을 저장.
+    관리자가 [알림 전송]으로 '앞으로도 받기'를 지정했음을 여러 직원에게 한 번에 저장.
+    일부 직원만 저장되는 일이 없도록 전부 저장되거나 전부 취소된다.
     문서 이름이 차단과 같아서(사용자+발신자+유형) 같은 유형의 기존 차단은 이 저장으로 풀리고,
     나중에 직원이 [이런 알림 차단]을 누르면 반대로 차단이 이 지정을 덮어쓴다.
     """
-    return _save_user_preference(user_id, sender, subject, "notify")
+    db = _get_firestore_client()
+    if db is None:
+        return False
+    try:
+        batch = db.batch()
+        for user_id in user_ids:
+            batch.set(*_preference_doc(db, user_id, sender, subject, "notify"))
+        batch.commit()
+        logger.info(f"Saved user preference: {user_ids} want notify for {sender}")
+        return True
+    except Exception as e:
+        logger.warning(f"Failed to save notify preferences: {e}")
+        return False
+
+
+def _preference_ref(db, user_id: str, sender: str, subject: Optional[str]):
+    """사용자+발신자+유형마다 하나인 지정 문서. (문서 위치, 유형)"""
+    import hashlib
+    type_pattern = extract_email_type_pattern(subject)
+    doc_id = hashlib.sha256(f"{user_id}_{sender}_{type_pattern}".encode()).hexdigest()[:32]
+    return db.collection(COLLECTION_USER_FEEDBACK).document(doc_id), type_pattern
 
 
 def _pref_data(doc_ref) -> Dict[str, Any]:
     data = doc_ref.get().to_dict()
     return data if isinstance(data, dict) else {}
+
+
+def _preference_doc(db, user_id: str, sender: str, subject: Optional[str], preference: str, keep_notify: bool = False):
+    """
+    저장할 (문서 위치, 내용).
+
+    created_at은 마지막으로 누른 때, notify_since는 '앞으로도 받기'가 처음 지정된 때다.
+    차단 문서에 notify_since가 있으면 '받기'를 덮어쓴 차단이라는 표시이고, 차단을 풀 때 그 지정으로 되돌린다.
+    """
+    doc_ref, type_pattern = _preference_ref(db, user_id, sender, subject)
+    now = datetime.utcnow().isoformat()
+    doc_data = {
+        "user_id": user_id,
+        "sender": sender,
+        "subject_pattern": type_pattern,  # 추출된 유형 패턴
+        "original_subject": subject[:200] if subject else None,  # 원본 제목 (나쁜 소식·광고 표시 비교에 사용)
+        "preference": preference,
+        "created_at": now,
+    }
+    previous = _pref_data(doc_ref) if preference == "notify" or keep_notify else {}
+    since = previous.get("notify_since") or previous.get("created_at") or now
+    if preference == "notify":
+        # 이미 '받기'였으면 처음 지정한 때를 유지한다 (다시 눌렀다고 그 전에 온 메일을 놓치지 않게)
+        doc_data["notify_since"] = since if previous.get("preference") == "notify" else now
+    elif previous.get("preference") == "notify" or previous.get("notify_since"):
+        doc_data["notify_since"] = since
+    return doc_ref, doc_data
 
 
 def _save_user_preference(user_id: str, sender: str, subject: Optional[str], preference: str, keep_notify: bool = False) -> bool:
@@ -226,31 +274,9 @@ def _save_user_preference(user_id: str, sender: str, subject: Optional[str], pre
         return False
     
     try:
-        # 제목에서 유형 패턴 추출
-        type_pattern = extract_email_type_pattern(subject)
-        
-        # User ID와 Sender, 유형 패턴을 조합하여 고유한 문서 ID 생성
-        import hashlib
-        combined = f"{user_id}_{sender}_{type_pattern}"
-        doc_id = hashlib.sha256(combined.encode()).hexdigest()[:32]
-        
-        doc_ref = db.collection(COLLECTION_USER_FEEDBACK).document(doc_id)
-        
-        doc_data = {
-            "user_id": user_id,
-            "sender": sender,
-            "subject_pattern": type_pattern,  # 추출된 유형 패턴
-            "original_subject": subject[:200] if subject else None,  # 원본 제목 (디버깅용)
-            "preference": preference,
-            "created_at": datetime.utcnow().isoformat()
-        }
-        if preference == "silent" and keep_notify:
-            # 관리자가 '앞으로도 받기'로 지정했던 유형이면 표시해 두고, 차단을 풀 때 그 지정으로 되돌린다
-            previous = _pref_data(doc_ref)
-            if previous.get("preference") == "notify" or previous.get("restore_notify") is True:
-                doc_data["restore_notify"] = True
+        doc_ref, doc_data = _preference_doc(db, user_id, sender, subject, preference, keep_notify)
         doc_ref.set(doc_data)
-        logger.info(f"Saved user preference: {user_id} wants {preference} for {sender} (type: {type_pattern})")
+        logger.info(f"Saved user preference: {user_id} wants {preference} for {sender} (type: {doc_data['subject_pattern']})")
         return True
     except Exception as e:
         logger.warning(f"Failed to save user preference: {e}")
@@ -268,18 +294,11 @@ def delete_user_silent_preference(user_id: str, sender: str, subject: Optional[s
         return False
     
     try:
-        import hashlib
-        # 제목에서 유형 패턴 추출 (저장할 때와 동일한 방식)
-        type_pattern = extract_email_type_pattern(subject)
-        combined = f"{user_id}_{sender}_{type_pattern}"
-        doc_id = hashlib.sha256(combined.encode()).hexdigest()[:32]
-        
-        doc_ref = db.collection(COLLECTION_USER_FEEDBACK).document(doc_id)
+        doc_ref, type_pattern = _preference_ref(db, user_id, sender, subject)
         current = _pref_data(doc_ref)
         if current.get("preference") == "notify":
             return True
-        if current.get("restore_notify") is True:
-            current.pop("restore_notify")
+        if current.get("notify_since"):
             doc_ref.set({**current, "preference": "notify", "created_at": datetime.utcnow().isoformat()})
         else:
             doc_ref.delete()
@@ -291,11 +310,17 @@ def delete_user_silent_preference(user_id: str, sender: str, subject: Optional[s
 
 
 def made_before(pref: Dict[str, Any], saved_at: Any) -> bool:
-    """지정이 그 시각(메일 기록이 저장된 때)보다 먼저 있었는지. 시각이 없거나 읽을 수 없으면 먼저로 본다."""
+    """
+    지정이 그 시각(메일 기록이 저장된 때)보다 먼저 있었는지. 시각이 없거나 읽을 수 없으면 먼저로 본다.
+    '받기'는 처음 지정한 때(notify_since)로 본다 — 직원이 잠깐 차단했다 풀어도 그 사이 온 메일을 놓치지 않게.
+    """
     def utc(t: datetime) -> datetime:
         return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
     try:
-        made_at = datetime.fromisoformat(pref["created_at"].replace("Z", "+00:00"))
+        made_at = pref["created_at"]
+        if pref.get("preference") == "notify":
+            made_at = pref.get("notify_since") or made_at
+        made_at = datetime.fromisoformat(made_at.replace("Z", "+00:00"))
         return utc(made_at) <= utc(saved_at)
     except (KeyError, TypeError, ValueError, AttributeError):
         return True
@@ -380,7 +405,7 @@ def _silence_polarity(keywords: set) -> set:
         for p in _SILENCE_POLARITY_TOKENS:
             if kw == p:
                 found.add(p)
-            elif not p.isascii() and kw.endswith(p):
+            elif not p.isascii() and kw.endswith(p) and not kw.endswith("예정지"):  # 예정지(장소)는 정지가 아니다
                 found.add(kw if kw[:-len(p)] in ("미", "불", "비") else p)
     return found
 
@@ -437,8 +462,9 @@ def _silence_patterns_match(pref_pattern: Optional[str], current_pattern: Option
 # 뜻하는 말은 자르기 전 제목에서 어미와 상관없이('반려됨'·'반려처리'·'않았습니다') 따로 찾는다.
 # '정지·중지·오류·연체'는 '정지훈님', '행정지원', '집중지원', '자연체험'에도 들어 있어 뒤에 오는 말까지 본다.
 _BAD_NEWS_RE = re.compile(
-    r"반려(?!견|묘|동물|생활|식물)|거절|거부|보류|실패|취소|불가(?!피|리)|미납|미승인|불승인|미통과|부적격|기각|독촉|않"
-    r"|(?:정지|중지|오류|연체)(?=[^가-힣]|$|[되된될됨됐돼하가를로입중]|안내|예정|처리|통보|조치|상태|발생|알림|기간)"
+    r"반려(?!견|묘|동물|생활|식물)|거절|거부|보류|실패(?!키지)|취소|불가(?!피|리)|미납|미승인|불승인|미통과|부적격|기각|독촉|않"
+    r"|(?:(?<!예)정지|중지|오류|연체)(?=[^가-힣]|$|[되된될됩됨됐돼하합했함가를로입중]|안내|예정|처리|통보|조치|상태|발생|알림|기간)"
+    r"|연체(?=료|금|이자)|오류(?=보고|내역|율)"
     r"|장애(?!인|\s*인식)"
     r"|denied|declined|reject|fail|paused|overdue|unpaid|suspend|cancel|\bnot\b")
 
