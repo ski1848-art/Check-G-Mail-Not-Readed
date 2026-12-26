@@ -11,6 +11,7 @@ business_mail.py - 제목으로 '꼭 와야 할 업무 메일'을 알아보는 �
   - 발신 전용 + 업무   : NOTIFY(바로 알림) 또는 ASK_AI(AI가 판단) — 종류는 아래 목록
   - 발신 전용 + 그 외  : 지금처럼 무시
   - '(광고)' 표시 메일 : 어떤 규칙으로도 살리지 않는다
+  - 앱 심사(애플)      : 거절·메시지·파일 문제·출시 승인 대기는 바로 알림, 진행 소식은 하루 한 번 모아서 알림
 
 종류를 더하거나 뺄 때는 실제 한 달 기록에 대입해 늘어나는 알림 수를 먼저 확인할 것.
 """
@@ -134,3 +135,74 @@ def classify_noreply(subject: Optional[str]) -> Optional[Tuple[str, str]]:
             promo = label in _PROMO_CHECKED_KINDS and _PROMO_CONTEXT_RE.search(s) and not _REAL_EVENT_RE.search(s)
             return (ASK_AI if promo else action), label
     return None
+
+
+# ── 앱 심사 메일 (애플 App Store Connect) ─────────────────
+# 2026-11-25~12-25 한 달 554통. '심사 대기 → 심사 중 → 완료 → 출시'처럼 읽기만 하면 되는 진행 소식이 대부분이라
+# 문제·할 일만 바로 알리고 나머지는 하루 한 번 모아서 알린다(app/services/bundle_service.py).
+# 아래에 없는 새 문구는 모으지 않고 원래대로 AI가 판단한다 — 처음 보는 문제를 다음 날까지 묵히지 않기 위해.
+BUNDLE = "bundle"
+_APP_REVIEW_SENDER = "no_reply@email.apple.com"
+_PLATFORM = r"\((?:ios|ipados|macos|tvos|visionos|watchos)\)"
+_APP_REVIEW_RULES = [
+    (NOTIFY, "심사에서 문제 발견", re.compile(rf"^there['’]s an issue with your (?P<app>.+?) {_PLATFORM} submission\.?$", re.I)),
+    (NOTIFY, "심사팀 메시지", re.compile(rf"^you have a message from app review about (?P<app>.+?)(?: {_PLATFORM})?\.?$", re.I)),
+    (NOTIFY, "올린 앱 파일 문제", re.compile(r"^the uploaded build for (?P<app>.+) has one or more issues\.?$", re.I)),
+    (BUNDLE, "심사 완료", re.compile(rf"^review of your (?P<app>.+?) {_PLATFORM} submission is complete\.?$", re.I)),
+    (BUNDLE, "새 버전 올리기 완료", re.compile(
+        r"^app store connect: version (?P<version>[\d.]+)(?: \([^)]*\))? for (?P<app>.+) has completed processing\.?$", re.I)),
+]
+_APP_STATUS_RE = re.compile(
+    rf"^(?:the status of your {_PLATFORM} app, (?P<app>.+), is now|your app, (?P<app2>.+), is) [\"“](?P<status>[^\"”]+)[\"”]\.?$", re.I)
+_APP_STATUSES = {
+    # 승인은 났지만 사람이 [출시]를 눌러야 스토어에 올라간다
+    "pending developer release": (NOTIFY, "승인됨 — 출시 버튼을 눌러야 함"),
+    "rejected": (NOTIFY, "심사 거절"),
+    "metadata rejected": (NOTIFY, "심사 거절"),
+    "invalid binary": (NOTIFY, "올린 앱 파일 문제"),
+    "removed from sale": (NOTIFY, "스토어에서 내려감"),
+    "developer removed from sale": (NOTIFY, "스토어에서 내려감"),
+    "prepare for submission": (BUNDLE, "제출 준비 중"),
+    "ready for review": (BUNDLE, "제출 준비됨"),
+    "waiting for review": (BUNDLE, "심사 대기"),
+    "in review": (BUNDLE, "심사 중"),
+    "processing for distribution": (BUNDLE, "출시 처리 중"),
+    "ready for distribution": (BUNDLE, "스토어 출시 완료"),
+    "ready for sale": (BUNDLE, "스토어 출시 완료"),
+    "developer rejected": (BUNDLE, "우리가 심사를 취소함"),  # 애플의 거절이 아니라 개발자가 스스로 취소한 상태
+}
+
+
+def classify_app_review(sender: Optional[str], subject: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    """앱 심사 메일의 종류. (NOTIFY|BUNDLE, 종류 이름, 앱 이름) 또는 None(앱 심사 메일이 아니거나 처음 보는 문구)."""
+    if (sender or "").strip().lower() != _APP_REVIEW_SENDER:
+        return None
+    # 앱 이름은 보여 줄 때 쓰므로 원래 대소문자를 지킨다
+    s = re.sub(r"\s+", " ", unicodedata.normalize("NFC", subject or "")).strip()
+    for action, label, pattern in _APP_REVIEW_RULES:
+        m = pattern.match(s)
+        if m:
+            version = m.groupdict().get("version")
+            return action, f"{label} ({version})" if version else label, m.group("app")
+    m = _APP_STATUS_RE.match(s)
+    if m:
+        known = _APP_STATUSES.get(m.group("status").strip().lower())
+        if known:
+            return known[0], known[1], m.group("app") or m.group("app2")
+    return None
+
+
+UNKNOWN_REVIEW = (NOTIFY, "처음 보는 문구")
+
+
+def app_review_kind(sender: Optional[str], subject: Optional[str]) -> Optional[Tuple[str, str]]:
+    """직원별 지정을 비교할 때 쓰는 종류. 처음 보는 문구도 하나의 종류로 본다. 앱 심사 메일이 아니면 None."""
+    if (sender or "").strip().lower() != _APP_REVIEW_SENDER:
+        return None
+    return (classify_app_review(sender, subject) or UNKNOWN_REVIEW)[:2]
+
+
+def is_bundled(sender: Optional[str], subject: Optional[str]) -> bool:
+    """바로 보내지 않고 하루 한 번 모아 보내는 메일인지."""
+    kind = classify_app_review(sender, subject)
+    return bool(kind) and kind[0] == BUNDLE

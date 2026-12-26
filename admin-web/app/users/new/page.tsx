@@ -27,6 +27,7 @@ export default function NewUserPage() {
   });
   const [newGmail, setNewGmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [existingId, setExistingId] = useState<string | null>(null); // 이미 등록된 직원을 다시 추가하려 한 경우
 
   const handleAddGmail = () => {
     if (!newGmail) return;
@@ -60,6 +61,7 @@ export default function NewUserPage() {
     }
 
     setSubmitting(true);
+    setExistingId(null);
     try {
       const res = await fetch("/api/routing-rules", {
         method: "POST",
@@ -68,6 +70,8 @@ export default function NewUserPage() {
       });
       if (res.ok) {
         router.push("/users");
+      } else if (res.status === 409) {
+        setExistingId(formData.slack_user_id);
       } else {
         const error = await res.json();
         toast(`저장 실패: ${error.error}`, "error");
@@ -105,6 +109,12 @@ export default function NewUserPage() {
             required
           />
           <p className="text-xs text-gray-500">Slack 프로필 → 더보기 → 멤버 ID 복사</p>
+          {existingId && (
+            <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              이미 등록된 직원입니다. 기존 설정은 바뀌지 않았습니다.{" "}
+              <Link href={`/users/${existingId}`} className="font-semibold underline hover:text-amber-900">기존 설정 열기</Link>
+            </div>
+          )}
         </div>
 
         <div className="space-y-2">

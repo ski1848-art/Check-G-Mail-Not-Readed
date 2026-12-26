@@ -8,15 +8,46 @@
  *   - action: "run_batch" → 수동 배치 실행 (Flask 백엔드 /run-batch 호출)
  *   - action: "set_limits" → 일일 AI 호출/비용 한도 변경
  * 
+ * [state] 화면에 보여 줄 실제 상태
+ *   paused(일시 중지) | limit(한도 초과로 쉬는 중) | stalled(15분 넘게 실행 기록 없음) | running(정상)
+ * 
  * [Firestore 구조]
+ *   system_control/ops_alerts, system_control/mailbox_health: 백엔드 ops_monitor가 기록
  *   system_control/status: { enabled, paused_at, daily_limit_calls, daily_limit_cost_usd, ... }
  *   daily_usage/{YYYY-MM-DD}: { calls, cost_usd, input_tokens, output_tokens }
  */
 import { NextRequest, NextResponse } from "next/server";
 import { getAdminSession } from "@/lib/auth";
 import { getDb } from "@/lib/firebase-admin";
-import { SYSTEM_CONTROL_COLLECTION, SYSTEM_CONTROL_DOC, DAILY_USAGE_COLLECTION, BACKEND_URL } from "@/lib/constants";
+import { SYSTEM_CONTROL_COLLECTION, SYSTEM_CONTROL_DOC, OPS_ALERTS_DOC, MAILBOX_HEALTH_DOC, DAILY_USAGE_COLLECTION, BACKEND_URL } from "@/lib/constants";
 import { backendHeaders } from "@/lib/backend";
+
+const STALLED_AFTER_MS = 15 * 60 * 1000;   // 5분마다 도는 배치가 세 번 연속 빠진 시간
+const MAILBOX_AFTER_MS = 30 * 60 * 1000;   // 잠깐의 오류는 보여 주지 않는다 (운영자 알림과 같은 기준)
+
+const toMs = (value: unknown) => (value ? new Date(String(value)).getTime() || 0 : 0);
+
+// changedAt: 재시작·한도 변경 시각 — 재시작 직후 다음 배치를 기다리는 동안 '멈춤'으로 보이지 않게
+function systemState(enabled: boolean, lastBatchAt: unknown, skippedAt: unknown, changedAt: unknown) {
+  if (!enabled) return "paused";
+  const [batch, skipped] = [toMs(lastBatchAt), toMs(skippedAt)];
+  if (Date.now() - Math.max(batch, skipped, toMs(changedAt)) > STALLED_AFTER_MS) return "stalled";
+  return skipped > batch ? "limit" : "running";
+}
+
+async function failingMailboxes(db: FirebaseFirestore.Firestore, failing: Record<string, { since: string; reason: string }>) {
+  const entries = Object.entries(failing || {}).filter(([, f]) => Date.now() - toMs(f.since) >= MAILBOX_AFTER_MS);
+  if (!entries.length) return [];
+  const rules = (await db.collection("routing_rules").get()).docs;
+  return entries.sort(([a], [b]) => a.localeCompare(b)).map(([email, f]) => ({
+    email,
+    reason: f.reason,
+    since: f.since,
+    users: rules
+      .filter(d => (d.data().gmail_accounts || []).includes(email))
+      .map(d => ({ id: d.id, name: d.data().slack_display_name || d.id })),
+  }));
+}
 
 /**
  * GET /api/system - 시스템 상태 조회
@@ -29,8 +60,10 @@ export async function GET(req: NextRequest) {
   
   try {
     // 1. 시스템 상태 조회
-    const statusDoc = await db.collection(SYSTEM_CONTROL_COLLECTION).doc(SYSTEM_CONTROL_DOC).get();
-    const statusData = statusDoc.exists ? statusDoc.data() : {};
+    const control = db.collection(SYSTEM_CONTROL_COLLECTION);
+    const [statusData, opsData, healthData] = (
+      await db.getAll(control.doc(SYSTEM_CONTROL_DOC), control.doc(OPS_ALERTS_DOC), control.doc(MAILBOX_HEALTH_DOC))
+    ).map(doc => doc.data());
     
     // 2. 오늘 일일 사용량 조회 (KST 기준)
     const kstOffset = 9 * 60 * 60 * 1000;
@@ -44,6 +77,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       // 시스템 상태
       enabled: statusData?.enabled ?? true,
+      state: systemState(statusData?.enabled ?? true, statusData?.last_batch_at, opsData?.skipped_at, statusData?.updated_at),
+      limitReason: opsData?.skip_reason || null,
+      failingMailboxes: await failingMailboxes(db, healthData?.failing),
       pausedAt: statusData?.paused_at || null,
       pausedBy: statusData?.paused_by || null,
       pauseReason: statusData?.pause_reason || null,
@@ -136,6 +172,10 @@ export async function POST(req: NextRequest) {
                 ? "배치 실행 실패: 백엔드 인증 키가 맞지 않습니다(INTERNAL_API_KEY 확인)."
                 : `배치 실행 실패 (백엔드 응답 ${response.status})`,
             }, { status: 502 });
+          }
+
+          if (result.status === "skipped") {
+            return NextResponse.json({ success: false, message: `실행하지 않았습니다: ${result.reason}` }, { status: 409 });
           }
 
           console.log(`[SYSTEM] Manual batch triggered by ${userEmail}. Result:`, result);

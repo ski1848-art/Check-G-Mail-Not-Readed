@@ -37,6 +37,7 @@ import time
 import threading
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
+from google.api_core import exceptions as gexc, retry as gretry
 from google.cloud import firestore
 from app.config import Config
 from app.utils.logger import get_logger
@@ -50,6 +51,11 @@ DAILY_USAGE_COLLECTION = "daily_usage"
 MONTHLY_USAGE_COLLECTION = "monthly_usage"
 SETTINGS_COLLECTION = "system_settings"
 SETTINGS_DOC = "general"
+
+# 저장소가 응답하지 않을 때 기본값(읽기 5분)까지 붙잡히지 않도록, 잠깐의 오류만 다시 시도하고 10초 안에 끝낸다
+QUICK = {"timeout": 5, "retry": gretry.Retry(
+    predicate=gretry.if_exception_type(gexc.ServiceUnavailable, gexc.InternalServerError, gexc.DeadlineExceeded, gexc.ResourceExhausted),
+    initial=0.3, maximum=2, timeout=10)}
 
 # 비용 알림 기본값
 DEFAULT_COST_ALERT_RECIPIENT = "U04E9PMTLTZ"  # 변홍주
@@ -115,7 +121,7 @@ class SettingsStore:
 
         try:
             logger.info("Refreshing system settings from Firestore...")
-            doc = self.db.collection("system_settings").document("general").get()
+            doc = self.db.collection("system_settings").document("general").get(**QUICK)
             if doc.exists:
                 self.settings = doc.to_dict()
                 logger.info("System settings loaded successfully.")
@@ -139,12 +145,13 @@ class SettingsStore:
             "daily_limit_calls": int,
             "daily_limit_cost_usd": float,
         }
+        읽지 못했으면 기본값에 "unknown": True를 붙인다 — 실제 한도를 모르므로 이것으로 '한도 초과'를 판단해 알리면 안 된다.
         """
         if not self.db:
             return {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
         
         try:
-            doc = self.db.collection(SYSTEM_CONTROL_COLLECTION).document(SYSTEM_CONTROL_DOC).get()
+            doc = self.db.collection(SYSTEM_CONTROL_COLLECTION).document(SYSTEM_CONTROL_DOC).get(**QUICK)
             if doc.exists:
                 data = doc.to_dict()
                 return {
@@ -161,7 +168,7 @@ class SettingsStore:
             return {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
         except Exception as e:
             logger.error(f"Error getting system status: {e}")
-            return {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
+            return {"unknown": True, "enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
     
     def set_system_enabled(self, enabled: bool, user: str = "system", reason: str = None) -> bool:
         """
@@ -194,18 +201,20 @@ class SettingsStore:
             logger.error(f"Error setting system status: {e}")
             return False
     
-    def update_last_batch_info(self, processed_count: int):
-        """배치 실행 정보 업데이트"""
+    def update_last_batch_info(self, processed_count: int) -> bool:
+        """배치 실행 정보 업데이트. 저장하지 못하면 False (저장소 고장 감지용)"""
         if not self.db:
-            return
+            return True
         
         try:
             self.db.collection(SYSTEM_CONTROL_COLLECTION).document(SYSTEM_CONTROL_DOC).set({
                 "last_batch_at": datetime.now(timezone.utc).isoformat(),
                 "last_batch_processed": processed_count,
             }, merge=True)
+            return True
         except Exception as e:
             logger.error(f"Error updating last batch info: {e}")
+            return False
     
     def set_daily_limits(self, limit_calls: int = None, limit_cost_usd: float = None) -> bool:
         """일일 한도 설정"""
@@ -433,12 +442,13 @@ class SettingsStore:
             }
         return False, {}
 
-    def is_system_enabled(self) -> Tuple[bool, str]:
+    def is_system_enabled(self, status: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         """
         시스템 실행 가능 여부 체크 (활성화 상태 + 한도 체크).
+        status: 이미 읽은 get_system_status() 결과가 있으면 넘겨 중복 read 방지
         Returns: (enabled: bool, reason: str)
         """
-        status = self.get_system_status()
+        status = status or self.get_system_status()
 
         # 1. 수동 중지 상태 체크
         if not status.get("enabled", True):

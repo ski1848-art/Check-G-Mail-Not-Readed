@@ -16,7 +16,7 @@ import re
 import unicodedata
 from typing import Optional, Dict, Any, Tuple, List
 from app.config import Config
-from app.core.business_mail import is_ad_labeled
+from app.core.business_mail import NOTIFY, UNKNOWN_REVIEW, app_review_kind, is_ad_labeled
 from app.utils.logger import get_logger
 
 logger = get_logger("learning_store")
@@ -229,11 +229,25 @@ def save_user_notify_preferences(user_ids: List[str], sender: str, subject: Opti
 
 
 def _preference_ref(db, user_id: str, sender: str, subject: Optional[str]):
-    """사용자+발신자+유형마다 하나인 지정 문서. (문서 위치, 유형)"""
+    """사용자+발신자+유형마다 하나인 지정 문서. (문서 위치, 유형)
+
+    앱 심사 메일은 유형(제목 앞 30자)이 모두 같으므로, 바로 알리는 종류는 종류 이름을 붙여 따로 둔다.
+    한 문서를 같이 쓰면 '출시 대기'를 차단하는 순간 먼저 해 둔 '진행 소식' 차단이 풀린다.
+    """
     import hashlib
     type_pattern = extract_email_type_pattern(subject)
-    doc_id = hashlib.sha256(f"{user_id}_{sender}_{type_pattern}".encode()).hexdigest()[:32]
-    return db.collection(COLLECTION_USER_FEEDBACK).document(doc_id), type_pattern
+
+    def ref(kind: str = ""):
+        doc_id = hashlib.sha256(f"{user_id}_{sender}_{type_pattern}{kind}".encode()).hexdigest()[:32]
+        return db.collection(COLLECTION_USER_FEEDBACK).document(doc_id)
+
+    review = app_review_kind(sender, subject)
+    if review and review[0] == NOTIFY:
+        # 예전에 저장한 같은 종류의 지정이 있으면 그 문서를 그대로 쓴다 (그래야 예전 차단도 풀 수 있다)
+        original = _pref_data(ref()).get("original_subject")
+        if not original or app_review_kind(sender, original) != review:
+            return ref(f"_{review[1]}"), type_pattern
+    return ref(), type_pattern
 
 
 def _pref_data(doc_ref) -> Dict[str, Any]:
@@ -506,6 +520,8 @@ def get_user_decision(user_id: str, sender: str, subject: str, prefs: Optional[L
     예외:
       - 차단할 때 본 제목에는 없던 '나쁜 소식'(반려·실패·취소 등)이 지금 제목에 있으면 그 차단은 적용하지 않는다
       - '(광고)' 표시 메일에는, 광고 표시가 없던 메일로 지정한 '앞으로도 받기'를 적용하지 않는다
+      - 앱 심사 메일은 앱 이름·상태가 잘려 유형이 모두 같아지므로, 지정한 메일과 지금 메일 중 하나라도
+        바로 알리는 종류(출시 승인 대기·앱 파일 문제 등)이면 종류가 같을 때만 적용한다
     지정 하나가 깨진 데이터여도 그것만 건너뛰고(알림 쪽으로 실패) 나머지는 계속 본다.
     prefs를 넘기면 저장소를 다시 읽지 않는다.
 
@@ -524,6 +540,7 @@ def get_user_decision(user_id: str, sender: str, subject: str, prefs: Optional[L
     current_sender = (sender or "").lower().strip()
 
     bad_news, ad_labeled = _bad_news(subject), is_ad_labeled(subject)
+    review = app_review_kind(sender, subject)
 
     exact, similar = [], set()
     for pref in prefs:
@@ -539,6 +556,11 @@ def get_user_decision(user_id: str, sender: str, subject: str, prefs: Optional[L
             if preference == "silent" and original and bad_news - _bad_news(original):
                 continue
             if preference == "notify" and ad_labeled and not is_ad_labeled(original):
+                continue
+            was = app_review_kind(sender, original or pref.get("subject_pattern")) if review else None
+            if was == UNKNOWN_REVIEW and not original:
+                was = None  # 예전 형식은 제목이 잘려 있어 종류를 알 수 없다
+            if was and was != review and NOTIFY in (was[0], review[0]):
                 continue
             if pref_pattern in current_patterns:
                 exact.append((str(pref.get("created_at") or ""), preference == "silent", preference))
@@ -588,10 +610,14 @@ def save_email_event_snapshot(
     llm_cache_read_tokens: Optional[int] = None,
     llm_cache_write_tokens: Optional[int] = None,
     muted_only: bool = False,
+    bundled: bool = False,
+    sent_at_once: bool = False,
 ) -> bool:
     """
     메일 처리 결과를 Firestore에 스냅샷으로 저장.
     muted_only: 받는 사람이 모두 직접 차단한 유형이라 중요도를 판단하지 않고 '무시'로 적은 기록
+    bundled: 바로 보내지 않고 하루 한 번 모아 보내는 메일 (앱 심사 진행 소식)
+    sent_at_once: 모아 보내는 메일이지만 받는 사람 모두 '앞으로도 받기'라 바로 보낸 기록 (관리자 화면 표시용)
     
     Returns:
         bool: 저장 성공 여부
@@ -631,6 +657,10 @@ def save_email_event_snapshot(
         }
         if muted_only:
             doc_data["muted_only"] = True
+        if bundled:
+            doc_data["bundled"] = True
+        if sent_at_once:
+            doc_data["sent_at_once"] = True
         doc_ref.set(doc_data)
         logger.debug(f"Saved email event snapshot: {email_id}")
         return True

@@ -16,7 +16,7 @@ slack_service.py - Slack Bot 알림 전송 서비스
 [인터랙티브 버튼]
   - Gmail 열기: URL 버튼 (Gmail 검색 링크)
   - 읽음 처리: mark_as_read_gmail → Gmail API로 UNREAD 라벨 제거
-  - 해당 유형 알림 차단: silent_forever → 학습 데이터 저장 (발신자+유형 패턴)
+  - 이런 알림 차단: silent_forever → 학습 데이터 저장 (발신자+유형 패턴, 누른 본인에게만 적용)
 """
 from typing import List, Optional
 import json
@@ -34,6 +34,35 @@ def to_kst(dt: datetime) -> datetime:
         # naive datetime이면 UTC로 간주
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(KST)
+
+
+def escape_mrkdwn(text: str) -> str:
+    """Slack 특수문자를 글자 그대로 보이게 바꾼다 (메일에서 온 글자가 링크·멘션으로 바뀌지 않도록)."""
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def mail_kind_name(sender: Optional[str], subject: Optional[str]) -> str:
+    """차단 안내에 보여 줄 메일 종류 이름. 앱 심사 메일은 제목 앞부분이 모두 같아 구분되지 않으므로 판정한 이름을 쓴다."""
+    from app.core.business_mail import NOTIFY, classify_app_review
+    from app.services.learning_store import extract_email_type_pattern
+    review = classify_app_review(sender, subject)
+    if review:
+        return f"앱 심사 — {review[1]}" if review[0] == NOTIFY else f"앱 심사 진행 소식 ({review[1]} 등)"
+    return extract_email_type_pattern(subject)
+
+
+def build_silence_confirm(sender: Optional[str], subject: Optional[str]) -> dict:
+    """[이런 알림 차단]을 눌렀을 때 뜨는 확인창. 무엇이 꺼지는지와 나에게만 적용된다는 점을 보여 준다."""
+    cut = lambda s, n: s if len(s) <= n else s[:n - 1] + "…"
+    text = (f"보낸 곳: {cut(sender or '알 수 없음', 60)}\n종류: {cut(mail_kind_name(sender, subject), 50)}\n\n"
+            "여기서 오는 같은 종류의 메일 알림이 나에게만 꺼집니다. 동료의 알림은 그대로이고, 메일도 메일함에 그대로 옵니다. "
+            "되돌리려면 이 알림의 [다시 알림 받기]를 누르세요.")
+    return {  # Slack 한도: 제목 100자, 본문 300자
+        "title": {"type": "plain_text", "text": "이런 알림을 나에게만 끌까요?"},
+        "text": {"type": "plain_text", "text": text},
+        "confirm": {"type": "plain_text", "text": "차단"},
+        "deny": {"type": "plain_text", "text": "취소"},
+    }
 
 
 # 표준 마크다운 → Slack mrkdwn 정규화용 패턴
@@ -61,7 +90,7 @@ def normalize_mrkdwn(text: str) -> str:
     if not text:
         return text
     # 1) Slack 특수문자 이스케이프 (위장 링크/멘션 injection 심층방어). & 를 먼저.
-    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = escape_mrkdwn(text)
     # 2) 표준 마크다운 → Slack mrkdwn 정규화
     text = _MD_HEADING_RE.sub("", text)            # 줄머리 헤더 마크 제거(텍스트는 유지)
     text = _MD_BOLD_RE.sub(r"*\1*", text)          # **굵게** → *굵게*
@@ -158,34 +187,8 @@ class SlackService:
 
         for target in targets:
             try:
-                if target.target_type == "channel":
-                    # Channel message
-                    self.client.chat_postMessage(
-                        channel=target.target_id,
-                        text=fallback_text,
-                        blocks=blocks,
-                        unfurl_links=False
-                    )
-                    logger.info(f"Sent notification to channel: {target.target_id}")
-                    
-                elif target.target_type == "user":
-                    # DM to user
-                    # Open a DM channel first
-                    dm_response = self.client.conversations_open(users=[target.target_id])
-                    channel_id = dm_response["channel"]["id"]
-                    
-                    self.client.chat_postMessage(
-                        channel=channel_id,
-                        text=fallback_text,
-                        blocks=blocks,
-                        unfurl_links=False
-                    )
-                    logger.info(f"Sent DM to user: {target.target_id}")
-
-                else:
-                    logger.error(f"Unknown target type: {target.target_type} ({target.target_id})")
-                    continue
-                delivered.append(target)
+                if self._post(target, fallback_text, blocks):
+                    delivered.append(target)
 
             except SlackApiError as e:
                 logger.error(f"Failed to send notification to {target.target_id}: {e.response['error']}")
@@ -193,6 +196,52 @@ class SlackService:
                 logger.error(f"Unexpected error sending to {target.target_id}: {e}")
 
         return delivered
+
+    def _post(self, target: NotificationTarget, text: str, blocks: list) -> bool:
+        """대상 한 곳에 보낸다. Slack 오류는 예외로 올린다."""
+        if target.target_type == "channel":
+            channel_id = target.target_id
+        elif target.target_type == "user":  # DM 방을 먼저 연다
+            channel_id = self.client.conversations_open(users=[target.target_id])["channel"]["id"]
+        else:
+            logger.error(f"Unknown target type: {target.target_type} ({target.target_id})")
+            return False
+        self.client.chat_postMessage(channel=channel_id, text=text, blocks=blocks, unfurl_links=False)
+        logger.info(f"Sent DM to user: {target.target_id}" if target.target_type == "user"
+                    else f"Sent notification to channel: {target.target_id}")
+        return True
+
+    def _open(self, recipient_id: str) -> str:
+        """보낼 방의 ID. 채널(C·G로 시작)은 그대로, 사람이면 DM 방을 연다."""
+        if recipient_id.startswith(("C", "G")):
+            return recipient_id
+        return self.client.conversations_open(users=[recipient_id])["channel"]["id"]
+
+    def send_message(self, target: NotificationTarget, text: str, blocks: list) -> bool:
+        """메일 카드가 아닌 메시지(묶음·운영자 안내)를 보낸다. 실패하면 False."""
+        if not self.client:
+            logger.warning("Slack client not initialized. Message skipped.")
+            return False
+        try:
+            return self._post(target, text, blocks)
+        except SlackApiError as e:
+            logger.error(f"Failed to send message to {target.target_id}: {e.response['error']}")
+        except Exception as e:
+            logger.error(f"Unexpected error sending message to {target.target_id}: {e}")
+        return False
+
+    def send_operator_dm(self, recipient_id: str, title: str, lines: List[str]) -> bool:
+        """운영자에게 시스템 상태를 알린다 (app/services/ops_monitor.py). lines는 이미 이스케이프된 mrkdwn."""
+        blocks = [{"type": "header", "text": {"type": "plain_text", "text": title, "emoji": True}}]
+        text = ""
+        for line in lines:
+            if text and len(text) + len(line) > 2800:
+                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
+                text = ""
+            text += ("\n" if text else "") + line
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
+        kind = "channel" if recipient_id.startswith(("C", "G")) else "user"
+        return self.send_message(NotificationTarget(target_id=recipient_id, target_type=kind), title, blocks)
 
     def send_cost_alert_dm(
         self,
@@ -203,15 +252,14 @@ class SlackService:
         date_str: str,
     ) -> bool:
         """
-        비용 알림 DM 전송. recipient_id는 Slack 유저 ID.
+        비용 알림 전송. recipient_id는 Slack 사람 ID 또는 채널 ID.
         """
         if not self.client:
             logger.warning("Slack client not initialized. Cannot send cost alert.")
             return False
         try:
             percent_used = (current_cost_usd / limit_cost_usd * 100) if limit_cost_usd > 0 else 0
-            dm_response = self.client.conversations_open(users=[recipient_id])
-            channel_id = dm_response["channel"]["id"]
+            channel_id = self._open(recipient_id)
             self.client.chat_postMessage(
                 channel=channel_id,
                 text=f"[비용 경고] AI 사용 비용이 한도의 {percent_used:.0f}%에 도달했습니다.",
@@ -231,7 +279,7 @@ class SlackService:
                     },
                     {
                         "type": "context",
-                        "elements": [{"type": "mrkdwn", "text": "한도는 관리자 화면 → 설정에서 바꿀 수 있습니다."}]
+                        "elements": [{"type": "mrkdwn", "text": "몇 %에서 알릴지는 관리자 화면 → 설정에서 바꿀 수 있습니다."}]
                     }
                 ]
             )
@@ -258,8 +306,7 @@ class SlackService:
             recent_cpc = detail.get("recent_cost_per_call", 0.0)
             days = detail.get("sample_days", 0)
             date_str = detail.get("date", "")
-            dm_response = self.client.conversations_open(users=[recipient_id])
-            channel_id = dm_response["channel"]["id"]
+            channel_id = self._open(recipient_id)
             self.client.chat_postMessage(
                 channel=channel_id,
                 text=f"[급증 경고] AI 사용량이 최근 {days}일 평균 대비 급증({kind})했습니다.",
@@ -400,24 +447,7 @@ class SlackService:
                             "subject": event.subject
                         }, ensure_ascii=False),
                         "action_id": "silent_forever",
-                        "confirm": {
-                            "title": {
-                                "type": "plain_text",
-                                "text": "앞으로 비슷한 알림을 차단할까요?"
-                            },
-                            "text": {
-                                "type": "plain_text",
-                                "text": "이 발신자가 보내는 비슷한 메일만 알림이 꺼집니다. 다른 중요한 메일은 평소처럼 알림이 옵니다."
-                            },
-                            "confirm": {
-                                "type": "plain_text",
-                                "text": "차단"
-                            },
-                            "deny": {
-                                "type": "plain_text",
-                                "text": "취소"
-                            }
-                        }
+                        "confirm": build_silence_confirm(event.sender, event.subject)
                     }
                 ]
             }

@@ -126,26 +126,29 @@ class GmailService:
         delegated_creds = self.base_creds.with_scopes(self.GMAIL_SCOPES).with_subject(user_email)
         return build('gmail', 'v1', credentials=delegated_creds, cache_discovery=False)
 
-    def fetch_unread_emails(self, user_emails: List[str], max_results: int = 50) -> List[GmailEvent]:
+    def fetch_unread_emails(self, user_emails: List[str], max_results: int = 50, failures: Optional[dict] = None) -> List[GmailEvent]:
         """
         Fetch unread emails from Gmail for multiple users in parallel.
+        failures를 넘기면 읽지 못한 메일함을 {주소: 예외}로 채운다 (운영자 알림용).
         """
+        failures = {} if failures is None else failures
         all_events = []
         from concurrent.futures import ThreadPoolExecutor, as_completed
         max_workers = min(len(user_emails), 10)
         
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_user = {executor.submit(self._fetch_unread_for_user, user, max_results): user for user in user_emails}
+            future_to_user = {executor.submit(self._fetch_unread_for_user, user, max_results, failures): user for user in user_emails}
             for future in as_completed(future_to_user):
                 try:
                     user_events = future.result()
                     all_events.extend(user_events)
                 except Exception as e:
                     logger.error(f"Error fetching for {future_to_user[future]}: {e}")
+                    failures[future_to_user[future]] = e
         
         return all_events
     
-    def _fetch_unread_for_user(self, user_email: str, max_results: int = 50) -> List[GmailEvent]:
+    def _fetch_unread_for_user(self, user_email: str, max_results: int = 50, failures: Optional[dict] = None) -> List[GmailEvent]:
         gmail_client = self._get_gmail_client_for_user(user_email)
         query = 'is:unread in:inbox newer_than:1d'
         events = []
@@ -154,10 +157,13 @@ class GmailService:
             messages = response.get('messages', [])
         except Exception as e:
             logger.error(f"Gmail API error for {user_email}: {e}")
+            if failures is not None:
+                failures[user_email] = e
             return events
 
         # 한 통씩 따로 처리한다 — 한 통을 못 읽어도 뒤의 메일은 계속 확인하고,
         # 못 읽은 메일은 안 읽음 상태로 남아 있으므로 다음 배치에서 다시 시도된다.
+        unread_errors = []
         for msg_ref in messages:
             try:
                 message = gmail_client.users().messages().get(
@@ -170,6 +176,9 @@ class GmailService:
                     logger.error(f"Gmail message parse failed for {user_email}: id={msg_ref['id']} (skipped, others continue)")
             except Exception as e:
                 logger.error(f"Gmail message fetch failed for {user_email}: id={msg_ref.get('id')}: {e} (skipped, others continue)")
+                unread_errors.append(e)
+        if failures is not None and messages and len(unread_errors) == len(messages):
+            failures[user_email] = unread_errors[-1]  # 목록은 받았지만 한 통도 열지 못함 → 못 읽는 메일함으로 본다
         return events
     
     @staticmethod

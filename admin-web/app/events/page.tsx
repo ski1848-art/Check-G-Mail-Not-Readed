@@ -11,21 +11,21 @@
  * [테이블 컬럼]
  *   수신 시각 | 상태 | 메일 정보(제목/발신자/수신자) | 사유 | AI 점수 | 대상자 | 작업
  * 
- * [데이터 소스] /api/email-events (GET, 100건)
+ * [데이터 소스] /api/email-events (GET, 최근 100건. 날짜를 고르면 한국 시간 기준 그날 전체)
  */
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { format } from "date-fns";
 import { ko } from "date-fns/locale";
-import { RefreshCw, Search, Calendar, Mail, User, Info, Bell, BellOff, AlertTriangle, CheckCircle2, Ban, Loader2 } from "lucide-react";
+import { RefreshCw, Search, Calendar, Mail, User, Info, Bell, BellOff, AlertTriangle, Loader2 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
+import { eventStatus, StatusBadge, type EventStatusFields } from "@/components/ui/event-status";
 
-interface EmailEvent {
+interface EmailEvent extends EventStatusFields {
   id: string;
   subject: string;
   from_email: string;
   to_email: string;
-  final_category: string;
   llm_score_raw: number;
   reason: string; // 판별 사유 추가
   rule_decision: string;
@@ -66,8 +66,12 @@ export default function EventsPage() {
     };
   }, [selectedEvent]);
 
+  // 날짜·상태를 바꾸는 사이 늦게 도착한 이전 조회 결과가 새 결과를 덮어쓰지 않게 한다
+  const latestRequest = useRef(0);
+
   // fetchEvents를 useCallback으로 감싸서 polling에서 안전하게 호출 가능하게 함
   const fetchEvents = useCallback(async (isAuto = false) => {
+    const request = ++latestRequest.current;
     if (!isAuto) setLoading(true);
     try {
       let url = `/api/email-events?limit=100&t=${Date.now()}`;
@@ -86,6 +90,7 @@ export default function EventsPage() {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (request !== latestRequest.current) return;
 
       if (Array.isArray(data)) {
         setEvents(data);
@@ -96,9 +101,9 @@ export default function EventsPage() {
       }
     } catch (err) {
       console.error("Failed to fetch events:", err);
-      setError(true);
+      if (request === latestRequest.current) setError(true);
     } finally {
-      if (!isAuto) setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, [categoryFilter, dateFilter]);
 
@@ -157,7 +162,7 @@ export default function EventsPage() {
   };
 
   const handleManualBlock = async (emailId: string) => {
-    if (!confirm("앞으로 이 발신자의 유사한 메일 알림을 모두 차단하시겠습니까? (AI가 학습합니다)")) return;
+    if (!confirm("앞으로 이 발신자가 보내는 같은 종류의 메일 알림을 끌까요?\n\n이 메일을 받는 담당 직원 모두에게 적용됩니다. 메일은 메일함에 그대로 오고, [알림 전송]을 누르면 다시 켜집니다.")) return;
     
     setBlockingId(emailId);
     try {
@@ -167,7 +172,7 @@ export default function EventsPage() {
       const data = await res.json();
       
       if (res.ok) {
-        toast("차단 및 학습 요청이 완료되었습니다.", "success");
+        toast("같은 종류의 메일은 앞으로 알리지 않습니다.", "success");
         fetchEvents();
       } else {
         toast(`요청 실패: ${data.error || "알 수 없는 오류"}`, "error");
@@ -237,7 +242,7 @@ export default function EventsPage() {
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4">
             <div className="flex items-center gap-2">
               <span className="text-sm font-medium text-gray-500">날짜:</span>
               <div className="relative">
@@ -275,7 +280,11 @@ export default function EventsPage() {
           </div>
         )}
         {!loading && !error && (
-          <p className="mb-3 text-xs text-gray-400">최근 100건 중 {filteredEvents.length}건 표시 · 검색·필터는 이 100건 안에서만 적용됩니다.</p>
+          <p className="mb-3 text-xs text-gray-400">
+            {dateFilter
+              ? `${dateFilter.replace(/-/g, ".")} 하루(한국 시간) 메일 ${events.length}건 중 ${filteredEvents.length}건 표시`
+              : `최근 ${events.length}건 중 ${filteredEvents.length}건 표시 · 더 오래된 메일은 날짜를 골라 찾으세요.`}
+          </p>
         )}
 
         {/* 데스크톱: 표 */}
@@ -315,15 +324,7 @@ export default function EventsPage() {
                       {event.timestamp ? format(new Date(event.timestamp), "MM/dd HH:mm:ss", { locale: ko }) : "-"}
                     </td>
                     <td className="px-4 py-4">
-                      {event.final_category === "notify" ? (
-                        <span className="badge bg-green-50 px-2 py-1 text-green-700 ring-1 ring-inset ring-green-600/20">
-                          <CheckCircle2 className="h-3 w-3" /> 알림
-                        </span>
-                      ) : (
-                        <span className="badge bg-gray-50 px-2 py-1 text-gray-600 ring-1 ring-inset ring-gray-500/10">
-                          <Ban className="h-3 w-3" /> 무시
-                        </span>
-                      )}
+                      <StatusBadge event={event} />
                     </td>
                     <td className="px-4 py-4">
                       <div className="flex flex-col gap-1 max-w-md lg:max-w-xl">
@@ -428,15 +429,7 @@ export default function EventsPage() {
               <div key={event.id} className="rounded-xl border border-gray-200 bg-white p-4">
                 <div className="flex items-start justify-between gap-2">
                   <div className="font-semibold text-gray-900 text-sm line-clamp-2">{event.subject || "(제목 없음)"}</div>
-                  {event.final_category === "notify" ? (
-                    <span className="badge shrink-0 bg-green-50 px-2 py-1 text-green-700 ring-1 ring-inset ring-green-600/20">
-                      <CheckCircle2 className="h-3 w-3" /> 알림
-                    </span>
-                  ) : (
-                    <span className="badge shrink-0 bg-gray-50 px-2 py-1 text-gray-600 ring-1 ring-inset ring-gray-500/10">
-                      <Ban className="h-3 w-3" /> 무시
-                    </span>
-                  )}
+                  <StatusBadge event={event} />
                 </div>
                 <div className="mt-2 space-y-1 text-[11px] text-gray-500">
                   <div className="flex items-center gap-1"><Mail className="h-3 w-3" /> {event.from_email}</div>
@@ -515,15 +508,8 @@ export default function EventsPage() {
                 <div className="bg-gray-50 rounded-lg p-3 space-y-1.5 text-sm">
                   <div className="flex items-center gap-2">
                     <span className="text-gray-500">카테고리: </span>
-                    {selectedEvent.final_category === "notify" ? (
-                      <span className="badge bg-green-50 px-2 py-0.5 text-green-700 ring-1 ring-inset ring-green-600/20">
-                        <CheckCircle2 className="h-3 w-3" /> 알림
-                      </span>
-                    ) : (
-                      <span className="badge bg-gray-100 px-2 py-0.5 text-gray-600 ring-1 ring-inset ring-gray-500/10">
-                        <Ban className="h-3 w-3" /> 무시
-                      </span>
-                    )}
+                    <StatusBadge event={selectedEvent} />
+                    <span className="text-xs text-gray-500">{eventStatus(selectedEvent).help}</span>
                   </div>
                   <div>
                     <span className="text-gray-500">점수: </span>

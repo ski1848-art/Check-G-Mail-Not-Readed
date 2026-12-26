@@ -1,0 +1,104 @@
+"""시험용 메모리 저장소 — Firestore의 create/precondition/범위 조회와 '저장 실패'를 흉내 낸다."""
+import copy
+import itertools
+import threading
+
+from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound, ServiceUnavailable
+
+
+class _Snap:
+    def __init__(self, ref, row):
+        self.reference, self.exists = ref, row is not None
+        self._data, self.update_time = (copy.deepcopy(row[0]), row[1]) if row else (None, None)
+
+    def to_dict(self):
+        return self._data
+
+
+class _Ref:
+    def __init__(self, db, col, key):
+        self.db, self.col, self.id = db, col, key
+
+    def _write(self, op, data, check=lambda row: None):
+        with self.db.lock:
+            self.db.maybe_fail(op, self.col)
+            row = self.db.rows.get((self.col, self.id))
+            check(row)
+            if data is None:
+                self.db.rows.pop((self.col, self.id), None)
+            else:
+                self.db.rows[(self.col, self.id)] = (copy.deepcopy(data), next(self.db.clock))
+            self.db.writes.append((op, self.col))
+
+    def get(self, **_):
+        with self.db.lock:
+            self.db.maybe_fail("get", self.col)
+            return _Snap(self, self.db.rows.get((self.col, self.id)))
+
+    def create(self, data):
+        def check(row):
+            if row:
+                raise AlreadyExists("exists")
+        self._write("create", data, check)
+
+    def set(self, data, merge=False, **_):
+        with self.db.lock:
+            row = self.db.rows.get((self.col, self.id))
+            self._write("set", {**row[0], **data} if merge and row else data)
+
+    def update(self, data, option=None):
+        with self.db.lock:
+            row = self.db.rows.get((self.col, self.id))
+
+            def check(row):
+                if not row:
+                    raise NotFound("missing")
+                if option is not None and row[1] != option:
+                    raise FailedPrecondition("changed")
+            self._write("update", {**(row[0] if row else {}), **data}, check)
+
+    def delete(self, option=None):
+        def check(row):
+            if option is not None and (not row or row[1] != option):
+                raise FailedPrecondition("changed")
+        self._write("delete", None, check)
+
+
+class _Query:
+    def __init__(self, db, col, tests=()):
+        self.db, self.col, self.tests = db, col, tests
+
+    def document(self, key):
+        return _Ref(self.db, self.col, key)
+
+    def where(self, field, op, value):
+        ops = {"<": lambda a: a < value, "==": lambda a: a == value}
+        return _Query(self.db, self.col, (*self.tests, (field, ops[op])))
+
+    def stream(self):
+        with self.db.lock:
+            self.db.maybe_fail("query", self.col)
+            return [_Snap(_Ref(self.db, c, k), row) for (c, k), row in list(self.db.rows.items())
+                    if c == self.col and all(f in row[0] and t(row[0][f]) for f, t in self.tests)]
+
+
+class FakeFirestore:
+    def __init__(self):
+        self.rows, self.writes, self.failing = {}, [], set()
+        self.lock, self.clock = threading.RLock(), itertools.count(1)
+
+    def maybe_fail(self, op, col):
+        if (op, col) in self.failing or ("*", col) in self.failing or ("*", "*") in self.failing:
+            raise ServiceUnavailable("down")
+
+    def collection(self, name):
+        return _Query(self, name)
+
+    def get_all(self, refs):
+        return [r.get() for r in refs]
+
+    def write_option(self, last_update_time):
+        return last_update_time
+
+    def docs(self, col):
+        return {k: v[0] for (c, k), v in self.rows.items() if c == col}

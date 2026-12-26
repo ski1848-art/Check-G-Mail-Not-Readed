@@ -443,6 +443,8 @@ def flow(monkeypatch, prefs):
     monkeypatch.setattr(main.state_store, "is_processed", lambda mid, tid: (mid, tid) in f.processed)
     monkeypatch.setattr(main.state_store, "is_duplicate_by_content", lambda s, sub, t, **k: (s, sub, t) in f.recent)
     monkeypatch.setattr(main.state_store, "mark_processed", mark)
+    monkeypatch.setattr(main.state_store, "claim", lambda mid, tid: (mid, tid) not in f.processed)
+    monkeypatch.setattr(main.state_store, "release", lambda mid, tid: None)
     return f
 
 

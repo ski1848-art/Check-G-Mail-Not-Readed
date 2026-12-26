@@ -4,7 +4,7 @@
  * [반환 데이터]
  *   - totalUsers / activeUsers: 전체/활성 사용자 수
  *   - totalProcessedToday: 오늘 처리된 메일 수 (KST 기준)
- *   - notifiedToday / silencedToday: 알림 전송/무시 건수
+ *   - notifiedToday / bundledToday / silencedToday: 바로 알림 / 하루 한 번 모아서 알림 / 무시 건수
  *   - systemStatus: 시스템 상태 ("Healthy")
  */
 import { NextRequest, NextResponse } from "next/server";
@@ -41,8 +41,10 @@ export async function GET(req: NextRequest) {
     console.log(`[STATS] Found ${todayEventsSnapshot.size} events for today since ${todayStart.toISOString()}`);
     
     const totalProcessedToday = todayEventsSnapshot.size;
-    const notifiedToday = todayEventsSnapshot.docs.filter(doc => doc.data().final_category === 'notify').length;
-    const silencedToday = totalProcessedToday - notifiedToday;
+    const notifying = todayEventsSnapshot.docs.map(doc => doc.data()).filter(d => d.final_category === 'notify');
+    const bundledToday = notifying.filter(d => d.bundled && !d.sent_at_once).length;
+    const notifiedToday = notifying.length - bundledToday;
+    const silencedToday = totalProcessedToday - notifying.length;
 
     // 3. AI 판단 정확도 (예측값 - 이 데이터는 학습 데이터가 더 쌓여야 의미가 있지만 일단 구색을 맞춤)
     // 여기서는 간단히 전체 대비 알림 비중 등을 보냄
@@ -52,6 +54,7 @@ export async function GET(req: NextRequest) {
       activeUsers,
       totalProcessedToday,
       notifiedToday,
+      bundledToday,
       silencedToday,
       systemStatus: "Healthy",
       lastUpdated: new Date().toISOString()

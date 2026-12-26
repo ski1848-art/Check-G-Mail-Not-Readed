@@ -54,6 +54,10 @@ class AnalysisResult(BaseModel):
     # AI 호출/응답 해석이 실패해 만든 '임시' 결과인지 표시. True면 임계값을 적용하지 않고
     # 저장하지 않아 다음 배치에서 다시 판단한다(2026-11-29 점검 ②).
     ai_failed: bool = Field(default=False, exclude=True)
+    # 바로 보내지 않고 하루 한 번 모아 보내는 메일인지 (앱 심사 진행 소식 — app/services/bundle_service.py)
+    bundle: bool = False
+    # 전에 판단해 저장해 둔 결과를 다시 쓴 것인지 (이번 배치에서 새로 처리한 메일이 아님)
+    reused: bool = Field(default=False, exclude=True)
 
 class NotificationTarget(BaseModel):
     """
@@ -77,4 +81,5 @@ class ProcessedResult(BaseModel):
     targets: List[NotificationTarget] = Field(default_factory=list)
     notification_sent: bool = False
     error: Optional[str] = None
+    held: bool = False    # 저장소 문제로 판단하지 못하고 다음 배치로 미룬 것
 

@@ -2,7 +2,7 @@
  * /api/routing-rules - 라우팅 규칙 CRUD API
  * 
  * [GET]  전체 라우팅 규칙 목록 조회 (updated_at 내림차순)
- * [POST] 새 라우팅 규칙 생성 (Slack User ID + Gmail 계정 매핑)
+ * [POST] 새 라우팅 규칙 생성 (Slack User ID + Gmail 계정 매핑). 이미 있는 직원이면 덮어쓰지 않고 409
  * 
  * [Firestore 구조]
  *   Collection: routing_rules
@@ -59,7 +59,12 @@ export async function POST(req: NextRequest) {
       updated_by: session.user.email,
     };
 
-    await db.collection("routing_rules").doc(slack_user_id).set(data);
+    try {
+      await db.collection("routing_rules").doc(slack_user_id).create(data);
+    } catch (error: any) {
+      if (error?.code !== 6) throw error; // 6 = ALREADY_EXISTS
+      return NextResponse.json({ error: "이미 등록된 직원입니다", exists: true }, { status: 409 });
+    }
 
     // Audit Log
     await db.collection("audit_logs").add({

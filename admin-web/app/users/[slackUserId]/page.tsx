@@ -18,20 +18,21 @@ import { useState, useEffect } from "react";
 import { useRouter, useParams } from "next/navigation";
 import Link from "next/link";
 import { useToast } from "@/components/ui/toast";
+import { StatusBadge, type EventStatusFields } from "@/components/ui/event-status";
 import { Mail, ArrowLeft, BellOff, AlertTriangle } from "lucide-react";
 
 interface Preference {
   id: string;
   sender: string;
   subject_pattern?: string;
+  original_subject?: string | null; // 앱 심사 메일은 유형이 모두 같아, 차단할 때 본 제목이 있어야 구분된다
   created_at: string;
 }
 
-interface NotificationHistory {
+interface NotificationHistory extends EventStatusFields {
   id: string;
   subject: string;
   from_email: string;
-  final_category: string;
   created_at: string;
 }
 
@@ -155,7 +156,8 @@ export default function EditUserPage() {
 
   const unblockPreference = async (pref: Preference) => {
     const label = pref.subject_pattern ? `${pref.sender} (유형: ${pref.subject_pattern})` : pref.sender;
-    if (!confirm(`${label} 알림 차단을 해제하시겠습니까?`)) return;
+    const example = pref.original_subject ? `\n차단할 때 본 메일: ${pref.original_subject}` : "";
+    if (!confirm(`${label} 알림 차단을 해제하시겠습니까?${example}`)) return;
 
     try {
       const res = await fetch(`/api/routing-rules/${slackUserId}/preferences?id=${encodeURIComponent(pref.id)}`, {
@@ -324,11 +326,7 @@ export default function EditUserPage() {
                           <p className="text-xs text-gray-500 truncate max-w-xs">{item.subject}</p>
                         </td>
                         <td className="px-4 py-3">
-                          <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
-                            item.final_category === 'notify' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'
-                          }`}>
-                            {item.final_category === 'notify' ? '알림' : '무시'}
-                          </span>
+                          <StatusBadge event={item} />
                         </td>
                       </tr>
                     ))}
@@ -365,6 +363,9 @@ export default function EditUserPage() {
                       <p className="text-[11px] text-gray-600 truncate">
                         유형: {pref.subject_pattern || "전체 메일"}
                       </p>
+                      {pref.original_subject && pref.original_subject !== pref.subject_pattern && (
+                        <p className="text-[11px] text-gray-600 break-words">차단할 때 본 메일: {pref.original_subject}</p>
+                      )}
                       <p className="text-[10px] text-gray-400">차단일: {new Date(pref.created_at).toLocaleDateString()}</p>
                     </div>
                     <button

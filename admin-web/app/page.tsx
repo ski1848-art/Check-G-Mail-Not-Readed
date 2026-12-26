@@ -24,6 +24,7 @@ interface Stats {
   activeUsers: number;
   totalProcessedToday: number;
   notifiedToday: number;
+  bundledToday: number;
   silencedToday: number;
   systemStatus: string;
 }
@@ -57,6 +58,9 @@ interface CostStats {
 
 interface SystemStatus {
   enabled: boolean;
+  state: "paused" | "limit" | "stalled" | "running"; // 실제로 돌고 있는지까지 본 상태
+  limitReason: string | null;
+  failingMailboxes: { email: string; reason: string; since: string; users: { id: string; name: string }[] }[];
   pausedAt: string | null;
   pausedBy: string | null;
   pauseReason: string | null;
@@ -174,7 +178,9 @@ export default function DashboardPage() {
   const riskText = riskLevel === "danger" ? "text-red-600" : riskLevel === "warn" ? "text-amber-600" : "text-blue-600";
   const riskBar = riskLevel === "danger" ? "bg-red-500" : riskLevel === "warn" ? "bg-amber-500" : "bg-blue-500";
   const riskBadge = riskLevel === "danger" ? "bg-red-100 text-red-700" : riskLevel === "warn" ? "bg-amber-100 text-amber-700" : "bg-blue-100 text-blue-700";
-  const heroBorder = systemStatus == null ? "border-amber-200" : systemStatus.enabled ? "border-blue-100" : "border-red-200";
+  const running = systemStatus?.state === "running";
+  const stateLabel = { running: "정상 실행 중", paused: "일시 중지됨", limit: "한도 초과로 쉬는 중", stalled: "멈춘 것 같습니다" }[systemStatus?.state ?? "running"];
+  const heroBorder = systemStatus == null ? "border-amber-200" : running ? "border-blue-100" : "border-red-200";
   const costBorder = riskLevel === "danger" ? "border-red-200" : riskLevel === "warn" ? "border-amber-200" : "border-blue-100";
 
   return (
@@ -221,18 +227,26 @@ export default function DashboardPage() {
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-6">
               {/* 큰 상태 표시 */}
               <div className="flex items-center gap-4">
-                <div className={`w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 ${systemStatus.enabled ? 'bg-blue-50' : 'bg-red-100'}`}>
-                  {systemStatus.enabled ? (
+                <div className={`w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 ${running ? 'bg-blue-50' : 'bg-red-100'}`}>
+                  {running ? (
                     <CheckCircle2 className="h-8 w-8 text-blue-600" />
+                  ) : systemStatus.enabled ? (
+                    <AlertTriangle className="h-8 w-8 text-red-600" />
                   ) : (
                     <PauseCircle className="h-8 w-8 text-red-600" />
                   )}
                 </div>
                 <div>
                   <p className="text-sm text-gray-500">시스템 상태</p>
-                  <p className={`text-3xl font-bold ${systemStatus.enabled ? 'text-gray-900' : 'text-red-600'}`}>
-                    {systemStatus.enabled ? '정상 실행 중' : '일시 중지됨'}
+                  <p className={`text-3xl font-bold ${running ? 'text-gray-900' : 'text-red-600'}`}>
+                    {stateLabel}
                   </p>
+                  {systemStatus.state === "stalled" && (
+                    <p className="mt-1 text-sm text-red-600">15분 넘게 메일을 확인하지 못했습니다. [수동 실행]을 눌러도 그대로면 서버 점검이 필요합니다.</p>
+                  )}
+                  {systemStatus.state === "limit" && (
+                    <p className="mt-1 text-sm text-red-600">{systemStatus.limitReason} · 한도가 풀릴 때까지 메일 알림이 가지 않습니다.</p>
+                  )}
                   {systemStatus.enabled ? (
                     <p className="mt-1 text-sm text-gray-500">
                       마지막 실행: {systemStatus.lastBatchAt
@@ -293,6 +307,29 @@ export default function DashboardPage() {
           )}
         </div>
 
+        {/* 읽지 못하는 메일함 (30분 넘게 계속된 것만) */}
+        {!!systemStatus?.failingMailboxes?.length && (
+          <div role="alert" className="card border-2 border-amber-200 p-6 lg:col-span-12 lg:order-last">
+            <p className="flex items-center gap-2 font-bold text-amber-800">
+              <AlertTriangle className="h-5 w-5 shrink-0" /> 읽지 못하는 메일함 {systemStatus.failingMailboxes.length}개
+            </p>
+            <p className="mt-1 text-sm text-gray-600">이 주소로 온 메일은 알림이 가지 않습니다. 더 쓰지 않는 주소면 직원 이름을 눌러 목록에서 빼 주세요.</p>
+            <ul className="mt-3 divide-y divide-gray-100 text-sm">
+              {systemStatus.failingMailboxes.map(m => (
+                <li key={m.email} className="flex flex-col gap-1 py-2 sm:flex-row sm:items-center sm:gap-4">
+                  <span className="break-all font-medium text-gray-900 sm:w-72 sm:shrink-0">{m.email}</span>
+                  <span className="text-gray-600 sm:w-64 sm:shrink-0">{m.reason}</span>
+                  <span className="flex flex-wrap gap-x-3 gap-y-1">
+                    {m.users.map(u => (
+                      <Link key={u.id} href={`/users/${u.id}`} className="text-blue-600 underline hover:text-blue-700">{u.name}</Link>
+                    ))}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {/* 우: 오늘 AI 사용량 + 위험도 */}
         <div className={`card border-2 ${costBorder} p-6 lg:col-span-4`}>
           <div className="flex items-center justify-between">
@@ -334,7 +371,7 @@ export default function DashboardPage() {
         <div className="card p-5">
           <p className="text-xs font-medium text-gray-500 uppercase tracking-wider">오늘 보낸 알림</p>
           <p className="mt-1 text-3xl font-bold text-gray-900">{stats?.notifiedToday || 0}<span className="ml-1 text-sm font-normal text-gray-500">건</span></p>
-          <p className="mt-1 text-xs text-gray-500">전체 처리 중 {(stats?.notifiedToday || 0) / (stats?.totalProcessedToday || 1) * 100 | 0}%</p>
+          <p className="mt-1 text-xs text-gray-500">전체 처리 중 {(stats?.notifiedToday || 0) / (stats?.totalProcessedToday || 1) * 100 | 0}%{stats?.bundledToday ? ` · 모아서 알림 ${stats.bundledToday}건 별도` : ""}</p>
         </div>
         <div className="card p-5">
           <p className="text-xs font-medium text-gray-500 uppercase tracking-wider">오늘 무시된 메일</p>

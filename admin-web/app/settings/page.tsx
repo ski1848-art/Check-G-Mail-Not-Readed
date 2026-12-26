@@ -300,15 +300,15 @@ export default function SettingsPage() {
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-semibold text-gray-700">관리자 알림 Slack 채널 ID</label>
+                <label className="block text-sm font-semibold text-gray-700">관리자 알림을 받을 사람</label>
                 <input
                   type="text"
-                  placeholder="예: C0123456789"
+                  placeholder="예: U0123456789"
                   className="input max-w-sm"
                   value={settings.cost_alert_slack_channel ?? ""}
                   onChange={(e) => setSettings({ ...settings, cost_alert_slack_channel: e.target.value })}
                 />
-                <p className="text-xs text-gray-400">Slack 채널 ID (C로 시작하는 코드). 비워두면 알림을 보내지 않습니다.</p>
+                <p className="text-xs text-gray-400">Slack 사람 ID(U로 시작) 또는 채널 ID(C로 시작). 비워 두면 기본 담당자에게 갑니다. 메일 확인이 멈추거나 메일함을 읽지 못할 때도 여기로 알립니다.</p>
               </div>
             </div>
           </div>
