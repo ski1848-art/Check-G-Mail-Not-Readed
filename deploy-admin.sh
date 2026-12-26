@@ -7,8 +7,8 @@
 #     NEXTAUTH_SECRET=<랜덤 문자열, openssl rand -hex 32>
 #     GOOGLE_CLIENT_ID=<Google OAuth 클라이언트 ID>
 #     GOOGLE_CLIENT_SECRET=<Google OAuth 클라이언트 시크릿>
-#     ALLOWED_EMAIL_DOMAIN=hotseller.co.kr
-#     ADMIN_EMAILS=ski1848@hotseller.co.kr
+#     ADMIN_EMAILS=<들어올 수 있는 사람의 메일 주소, 여러 명이면 쉼표로 구분>
+#     (ALLOWED_EMAIL_DOMAIN은 비워 둔다. 값을 넣으면 그 도메인 계정 전체가 들어올 수 있다)
 # ─────────────────────────────────────────────────────
 
 set -e
@@ -44,6 +44,11 @@ if [ -z "$GOOGLE_CLIENT_ID" ] || [ -z "$GOOGLE_CLIENT_SECRET" ]; then
     exit 1
 fi
 
+if [ -z "$ADMIN_EMAILS" ]; then
+    echo "Error: ADMIN_EMAILS 미설정. 관리자 화면에 들어올 사람의 메일 주소를 .env에 추가하세요."
+    exit 1
+fi
+
 # 이미지 빌드 (admin-web 디렉터리 기준)
 echo "Building admin-web image..."
 gcloud builds submit ./admin-web --tag ${IMAGE_NAME} --project ${PROJECT_ID}
@@ -63,8 +68,8 @@ gcloud run deploy ${SERVICE_NAME} \
     --set-env-vars GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID}" \
     --set-env-vars GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET}" \
     --set-env-vars FIRESTORE_PROJECT_ID="${PROJECT_ID}" \
-    --set-env-vars ALLOWED_EMAIL_DOMAIN="${ALLOWED_EMAIL_DOMAIN:-hotseller.co.kr}" \
-    --set-env-vars ADMIN_EMAILS="${ADMIN_EMAILS:-ski1848@hotseller.co.kr}" \
+    --set-env-vars ALLOWED_EMAIL_DOMAIN="${ALLOWED_EMAIL_DOMAIN}" \
+    --set-env-vars "^|^ADMIN_EMAILS=${ADMIN_EMAILS}" \
     --set-env-vars FLASK_SERVICE_URL="${BACKEND_URL}" \
     --set-env-vars INTERNAL_API_KEY="${INTERNAL_API_KEY}" \
     --set-env-vars GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64="${GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64}"
