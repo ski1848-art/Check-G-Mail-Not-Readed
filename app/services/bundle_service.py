@@ -278,9 +278,15 @@ def _split(items: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
     return parts
 
 
+def _night_range() -> str:
+    """메시지에 적는 모으는 시간 (사용자 지정 표기, 2026-12-28)."""
+    at = Config.BUNDLE_TIME_KST
+    return f"00시부터 {at:%H}시{f' {at:%M}분' if at.minute else ''}까지"
+
+
 def bundle_title(items: List[Dict[str, Any]]) -> str:
     news = sum(map(_is_app_news, items))
-    return " · ".join(f"{name} {n}통" for name, n in (("밤사이 온 메일", len(items) - news), ("앱 심사 소식", news)) if n)
+    return " · ".join(f"{name} {n}통" for name, n in ((f"{_night_range()} 온 메일", len(items) - news), ("앱 심사 소식", news)) if n)
 
 
 def _line(item: Dict[str, Any], now: datetime) -> str:
@@ -290,7 +296,7 @@ def _line(item: Dict[str, Any], now: datetime) -> str:
     if kind:
         text, detail = _cut(kind[1], 200), []
         if kind[0] == NOTIFY:
-            text, detail = f"❗ {text}", [item.get("summary") or "확인이 필요합니다."]
+            detail = [item.get("summary") or "확인이 필요합니다."]
     else:
         text, detail = _cut(item["subject"], 100) or "(제목 없음)", [_cut(item["sender"], 60), item.get("summary")]
     text = escape_mrkdwn(text)
@@ -302,25 +308,24 @@ def _line(item: Dict[str, Any], now: datetime) -> str:
 
 
 def build_bundle_message(items: List[Dict[str, Any]], title: str, now: datetime) -> Tuple[str, list]:
-    """(미리보기 글, Slack 블록). 밤사이 온 메일을 먼저, 앱 심사 소식은 앱별로 묶어 시간 순서로 적는다."""
+    """(미리보기 글, Slack 블록). 새벽에 온 메일을 먼저, 앱 심사 소식은 앱별로 묶어 시간 순서로 적는다. 이모지는 쓰지 않는다(사용자 요청)."""
     groups: Dict[str, List[str]] = OrderedDict()
     for line in _merge(items):
         kind = classify_app_review(line["sender"], line["subject"])
         groups.setdefault(_cut(kind[2], 80) if kind else "", []).append(_line(line, now))
 
-    blocks: list = [{"type": "header", "text": {"type": "plain_text", "text": f"☀️ {title}", "emoji": True}}]
+    blocks: list = [{"type": "header", "text": {"type": "plain_text", "text": title, "emoji": True}}]
     # verbatim: 메일 제목·요약에 든 주소가 저절로 눌리는 링크로 바뀌지 않게 한다
     section = lambda text: blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text, "verbatim": True}})
     for app, lines in groups.items():
-        text = f"*📱 {escape_mrkdwn(app)}*" if app else ""
+        text = f"*[앱 심사] {escape_mrkdwn(app)}*" if app else ""
         for line in lines:
             if len(text) + len(line) > 2800:  # section 한 칸은 3,000자까지
                 section(text)
                 text = ""
             text += ("\n" if text else "") + line
         section(text)
-    at = Config.BUNDLE_TIME_KST
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
-        f"자정~오전 {at.hour}시{f' {at.minute}분' if at.minute else ''}에 온 알림과 앱 심사 진행 소식을 모았습니다. "
+        f"{_night_range()} 온 알림과 앱 심사 진행 소식을 모았습니다. "
         "보안 경고·결제 문제·인증번호·긴급 메일은 모으지 않고 바로 알립니다."}]})
     return title, blocks

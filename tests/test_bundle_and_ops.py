@@ -305,7 +305,7 @@ def test_bundle_goes_out_once_at_nine_thirty(world):
     assert world.bundles.send_due(kst(26, 9, 30)) == 3
     uid, title, blocks = world.slack.messages[0]
     text = blocks[1]["text"]["text"]
-    assert uid == "U1" and title == "앱 심사 소식 3통" and text.startswith(f"*📱 {APP}*")
+    assert uid == "U1" and title == "앱 심사 소식 3통" and text.startswith(f"*[앱 심사] {APP}*")
     assert [l.split("  ")[0] for l in text.split("\n")[1:]] == ["• 어제 20:00", "• 어제 20:30", "• 어제 21:00"]
     assert "심사 완료" in text and "rfc822msgid:a0@apple|메일 보기>" in text
     assert world.db.docs("bundle_queue") == {}
@@ -661,10 +661,13 @@ def test_night_mail_comes_in_one_morning_message(world):
     assert world.slack.cards == [] and len(world.slack.messages) == 1 and world.db.docs("bundle_queue") == {}
     _, title, blocks = world.slack.messages[0]
     texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
-    assert title == "밤사이 온 메일 1통 · 앱 심사 소식 2통"
+    assert title == "00시부터 09시 30분까지 온 메일 1통 · 앱 심사 소식 2통"
     assert texts[0].startswith("• 오늘 03:10  *견적 문의*  <https://") and texts[0].endswith("|메일 보기>\n> kim@x.com — 요약 첫째 줄입니다")
-    assert texts[1].startswith(f"*📱 {APP}*") and "❗" in texts[1].split("\n")[1] and "요약 첫째 줄" in texts[1] and "심사 완료" in texts[1]
-    assert "오전 9시 30분" in blocks[-1]["elements"][0]["text"]
+    assert texts[1].startswith(f"*[앱 심사] {APP}*") and "요약 첫째 줄" in texts[1] and "심사 완료" in texts[1]
+    footer = blocks[-1]["elements"][0]["text"]
+    assert footer.startswith("00시부터 09시 30분까지 온 알림과")
+    shown = "".join([title, blocks[0]["text"]["text"], *texts, footer])
+    assert not [c for c in shown if ord(c) >= 0x1F000 or 0x2600 <= ord(c) <= 0x27BF or ord(c) == 0xFE0F]  # 이모지 없이 (사용자 요청)
 
 
 def test_bundle_left_over_from_yesterday_does_not_ring_at_night(world):
