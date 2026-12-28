@@ -4,7 +4,7 @@ import itertools
 import threading
 
 from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound, ServiceUnavailable
-from google.cloud.firestore import ArrayUnion
+from google.cloud.firestore import ArrayUnion, Increment
 
 
 class _Snap:
@@ -36,7 +36,7 @@ class _Ref:
             self.db.maybe_fail("get", self.col)
             return _Snap(self, self.db.rows.get((self.col, self.id)))
 
-    def create(self, data):
+    def create(self, data, **_):
         def check(row):
             if row:
                 raise AlreadyExists("exists")
@@ -86,10 +86,34 @@ class _Query:
                     if c == self.col and all(f in row[0] and t(row[0][f]) for f, t in self.tests)]
 
 
+class _Batch:
+    """여러 문서를 한 번에 적는다 (하나라도 실패하면 아무것도 적지 않음)."""
+
+    def __init__(self, db):
+        self.db, self.ops = db, []
+
+    def set(self, ref, data, merge=False):
+        self.ops.append((ref, data, merge))
+
+    def commit(self, **_):
+        with self.db.lock:
+            for ref, data, _merge in self.ops:
+                self.db.maybe_fail("set", ref.col)
+            for ref, data, merge in self.ops:
+                row = self.db.rows.get((ref.col, ref.id))
+                old = row[0] if row else {}
+                new = {k: (old.get(k) or 0) + v.value if isinstance(v, Increment) else v for k, v in data.items()}
+                self.db.rows[(ref.col, ref.id)] = ({**old, **new} if merge else new, next(self.db.clock))
+                self.db.writes.append(("set", ref.col))
+
+
 class FakeFirestore:
     def __init__(self):
         self.rows, self.writes, self.failing = {}, [], set()
         self.lock, self.clock = threading.RLock(), itertools.count(1)
+
+    def batch(self):
+        return _Batch(self)
 
     def maybe_fail(self, op, col):
         if (op, col) in self.failing or ("*", col) in self.failing or ("*", "*") in self.failing:

@@ -92,6 +92,7 @@ def world(monkeypatch, db, store):
     monkeypatch.setattr(main, "bundle_service", w.bundles)
     monkeypatch.setattr(main, "ops_monitor", w.ops)
     monkeypatch.setattr(ls, "_get_firestore_client", lambda: db)
+    monkeypatch.setattr(ls, "_unsaved_events", {})
     monkeypatch.setattr(ls, "get_user_preferences", lambda uid: [p for p in w.prefs if p["user_id"] == uid])
     monkeypatch.setattr(main.router, "get_targets", lambda e: [user(u) for u in w.users])
     monkeypatch.setattr(main, "_record_llm_usage", lambda u: None)

@@ -32,9 +32,12 @@ settings_store.py - 시스템 설정 및 제어 관리
     미만이면 표본 부족으로 판정을 보류(오탐 방지)
   - 급증/월한도 알림은 spike_alert_sent / cost_alert_sent 플래그로 하루
     중복 전송을 방지
+  - 저장소가 고장 나도 한도는 살아 있다: 적지 못한 사용량은 이 서버가 기억해 한도에 함께 세고
+    다음에 이어서 적으며, 사용량을 읽지 못하면 '0원'이 아니라 '모름'으로 보고 AI를 부르지 않는다
 """
 import time
 import threading
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
 from google.api_core import exceptions as gexc, retry as gretry
@@ -57,6 +60,9 @@ QUICK = {"timeout": 5, "retry": gretry.Retry(
     predicate=gretry.if_exception_type(gexc.ServiceUnavailable, gexc.InternalServerError, gexc.DeadlineExceeded, gexc.ResourceExhausted),
     initial=0.3, maximum=2, timeout=10)}
 
+# 사용량을 읽지 못해 한도를 확인할 수 없을 때의 이유 (한도 초과가 아니므로 호출자가 따로 다룬다)
+USAGE_UNKNOWN = "AI 사용량 기록을 읽지 못하고 있습니다 (저장소 문제)"
+
 # 비용 알림 기본값
 DEFAULT_COST_ALERT_RECIPIENT = "U04E9PMTLTZ"  # 변홍주
 
@@ -76,6 +82,16 @@ class SettingsStore:
         return cls._instance
 
     def _init_store(self):
+        self._usage_lock = threading.Lock()
+        self._unsaved = Counter()  # {(날짜, 항목): 양} 저장소에 적지 못한 사용량
+        self._saving = Counter()   # 지금 적고 있는 사용량
+        self._alerted = set()      # {(날짜, 항목)} 보냈다고 적지 못했을 수도 있는 비용 알림
+        self._connect()
+        self.settings: Dict[str, Any] = {}
+        self.last_updated = 0
+        self.cache_ttl = 300  # 설정값은 조금 더 길게 캐시 (5분)
+
+    def _connect(self):
         self.db = None
         if Config.FIRESTORE_PROJECT_ID:
             try:
@@ -94,10 +110,6 @@ class SettingsStore:
                     os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds_backup
             except Exception as e:
                 logger.error(f"Failed to initialize Firestore client in SettingsStore: {e}")
-        
-        self.settings: Dict[str, Any] = {}
-        self.last_updated = 0
-        self.cache_ttl = 300  # 설정값은 조금 더 길게 캐시 (5분)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         self._refresh_if_needed()
@@ -147,8 +159,11 @@ class SettingsStore:
         }
         읽지 못했으면 기본값에 "unknown": True를 붙인다 — 실제 한도를 모르므로 이것으로 '한도 초과'를 판단해 알리면 안 된다.
         """
+        if not self.db and Config.FIRESTORE_PROJECT_ID:
+            self._connect()  # 서버가 켜질 때 연결에 실패했으면 다시 해 본다
         if not self.db:
-            return {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
+            status = {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0}
+            return {"unknown": True, **status} if Config.FIRESTORE_PROJECT_ID else status  # 저장소 없이 쓰는 개발 환경은 그대로
         
         try:
             doc = self.db.collection(SYSTEM_CONTROL_COLLECTION).document(SYSTEM_CONTROL_DOC).get(**QUICK)
@@ -246,64 +261,68 @@ class SettingsStore:
         kst = timezone(timedelta(hours=9))
         return datetime.now(kst).strftime("%Y-%m-%d")
     
+    def _not_saved_yet(self, period: str, field: str) -> float:
+        """저장소에 아직 적히지 않은 이 서버의 사용량. period: 'YYYY-MM-DD' 또는 'YYYY-MM'"""
+        with self._usage_lock:
+            return sum(n for box in (self._unsaved, self._saving) for (day, f), n in box.items() if f == field and day.startswith(period))
+
     def get_daily_usage(self) -> Dict[str, Any]:
         """
-        오늘의 사용량 조회.
-        Returns: {"calls": int, "cost_usd": float}
+        오늘의 사용량 조회 (저장소에 적지 못한 이 서버의 사용량 포함).
+        Returns: {"calls": int, "cost_usd": float, ...}. 읽지 못했으면 "unknown": True를 붙인다.
         """
         if not self.db:
             return {"calls": 0, "cost_usd": 0.0}
         
+        today = self._get_today_key()
         try:
-            today = self._get_today_key()
-            doc = self.db.collection(DAILY_USAGE_COLLECTION).document(today).get()
-            if doc.exists:
-                data = doc.to_dict()
-                return {
-                    "date": today,
-                    "calls": data.get("calls", 0),
-                    "cost_usd": data.get("cost_usd", 0.0),
-                    "input_tokens": data.get("input_tokens", 0),
-                    "output_tokens": data.get("output_tokens", 0),
-                    "cost_alert_sent": data.get("cost_alert_sent", False),
-                    "spike_alert_sent": data.get("spike_alert_sent", False),
-                }
-            return {"date": today, "calls": 0, "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cost_alert_sent": False, "spike_alert_sent": False}
+            data = self.db.collection(DAILY_USAGE_COLLECTION).document(today).get(**QUICK).to_dict() or {}
         except Exception as e:
             logger.error(f"Error getting daily usage: {e}")
-            return {"date": self._get_today_key(), "calls": 0, "cost_usd": 0.0}
+            return {"unknown": True, "date": today, "calls": 0, "cost_usd": 0.0}
+        return {
+            "date": today,
+            **{f: (data.get(f) or 0) + self._not_saved_yet(today, f) for f in ("calls", "cost_usd", "input_tokens", "output_tokens")},
+            **{f: bool(data.get(f)) or (today, f) in self._alerted for f in ("cost_alert_sent", "spike_alert_sent")},
+        }
     
     def increment_daily_usage(self, calls: int = 1, cost_usd: float = 0.0, 
                               input_tokens: int = 0, output_tokens: int = 0) -> bool:
-        """일일 사용량 증가"""
+        """일일·월 사용량 증가. 적지 못하면 이 서버가 기억해 한도에 함께 세고, 다음 호출 때 이어서 적는다."""
         if not self.db:
             return False
         
+        today = self._get_today_key()
+        amount = Counter({(today, "calls"): calls, (today, "cost_usd"): cost_usd,
+                          (today, "input_tokens"): input_tokens, (today, "output_tokens"): output_tokens})
+        with self._usage_lock:
+            amount.update(self._unsaved)
+            self._unsaved.clear()
+            self._saving.update(amount)
+        saved = False
         try:
-            today = self._get_today_key()
-            doc_ref = self.db.collection(DAILY_USAGE_COLLECTION).document(today)
-            
             # daily + monthly를 원자적 배치로 1커밋 (부분 실패로 인한 집계 불일치 방지)
             now_iso = datetime.now(timezone.utc).isoformat()
-            month = today[:7]  # YYYY-MM
-
-            def _usage_payload():
-                return {
-                    "calls": firestore.Increment(calls),
-                    "cost_usd": firestore.Increment(cost_usd),
-                    "input_tokens": firestore.Increment(input_tokens),
-                    "output_tokens": firestore.Increment(output_tokens),
-                    "updated_at": now_iso,
-                }
-
             batch = self.db.batch()
-            batch.set(doc_ref, _usage_payload(), merge=True)
-            batch.set(self.db.collection(MONTHLY_USAGE_COLLECTION).document(month), _usage_payload(), merge=True)
-            batch.commit()
-            return True
+            for collection, length in ((DAILY_USAGE_COLLECTION, 10), (MONTHLY_USAGE_COLLECTION, 7)):  # YYYY-MM-DD / YYYY-MM
+                totals = Counter()
+                for (day, field), n in amount.items():
+                    totals[(day[:length], field)] += n
+                for period in {key for key, _ in totals}:
+                    batch.set(self.db.collection(collection).document(period), {
+                        **{field: firestore.Increment(n) for (key, field), n in totals.items() if key == period},
+                        "updated_at": now_iso,
+                    }, merge=True)
+            batch.commit(**QUICK)
+            saved = True
         except Exception as e:
-            logger.error(f"Error incrementing daily usage: {e}")
-            return False
+            logger.error(f"Error incrementing daily usage (kept in memory): {e}")
+        with self._usage_lock:
+            self._saving.subtract(amount)
+            self._saving = +self._saving  # 0이 된 항목 정리
+            if not saved:
+                self._unsaved.update(amount)
+        return saved
     
     def check_daily_limit_exceeded(self, status: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         """
@@ -312,6 +331,8 @@ class SettingsStore:
         """
         status = status or self.get_system_status()
         usage = self.get_daily_usage()
+        if usage.get("unknown"):
+            return True, USAGE_UNKNOWN
         
         limit_calls = status.get("daily_limit_calls", 1000)
         limit_cost = status.get("daily_limit_cost_usd", 5.0)
@@ -336,23 +357,16 @@ class SettingsStore:
         return self._get_today_key()[:7]
 
     def get_monthly_usage(self) -> Dict[str, Any]:
-        """이번 달 누적 사용량 조회."""
+        """이번 달 누적 사용량 조회 (저장소에 적지 못한 이 서버의 사용량 포함). 읽지 못했으면 "unknown": True"""
         if not self.db:
             return {"month": self._get_month_key(), "calls": 0, "cost_usd": 0.0}
         try:
             month = self._get_month_key()
-            doc = self.db.collection(MONTHLY_USAGE_COLLECTION).document(month).get()
-            if doc.exists:
-                data = doc.to_dict()
-                return {
-                    "month": month,
-                    "calls": data.get("calls", 0),
-                    "cost_usd": data.get("cost_usd", 0.0),
-                }
-            return {"month": month, "calls": 0, "cost_usd": 0.0}
+            data = self.db.collection(MONTHLY_USAGE_COLLECTION).document(month).get(**QUICK).to_dict() or {}
+            return {"month": month, **{f: (data.get(f) or 0) + self._not_saved_yet(month, f) for f in ("calls", "cost_usd")}}
         except Exception as e:
             logger.error(f"Error getting monthly usage: {e}")
-            return {"month": self._get_month_key(), "calls": 0, "cost_usd": 0.0}
+            return {"unknown": True, "month": self._get_month_key(), "calls": 0, "cost_usd": 0.0}
 
     def check_monthly_limit_exceeded(self, status: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         """월 비용 한도 초과 여부."""
@@ -360,7 +374,10 @@ class SettingsStore:
         limit = status.get("monthly_limit_cost_usd", Config.MONTHLY_LIMIT_COST_USD)
         if not limit or limit <= 0:
             return False, ""
-        current = self.get_monthly_usage().get("cost_usd", 0.0)
+        usage = self.get_monthly_usage()
+        if usage.get("unknown"):
+            return True, USAGE_UNKNOWN
+        current = usage.get("cost_usd", 0.0)
         if current >= limit:
             return True, f"월 비용 한도 초과 (${current:.2f}/${limit:.2f})"
         return False, ""
@@ -381,7 +398,7 @@ class SettingsStore:
         from datetime import timedelta
         kst = timezone(timedelta(hours=9))
         base = datetime.now(kst)
-        out = []
+        out, complete = [], True
         for i in range(1, days + 1):
             d = (base - timedelta(days=i)).strftime("%Y-%m-%d")
             try:
@@ -395,7 +412,9 @@ class SettingsStore:
                     })
             except Exception as e:
                 logger.error(f"Error reading daily usage {d}: {e}")
-        self._recent_usage_cache = (cache_key, out)
+                complete = False
+        if complete:  # 덜 읽은 것을 하루 내내 쓰면 급증 감지가 그날 꺼진다
+            self._recent_usage_cache = (cache_key, out)
         return out
 
     def check_usage_spike(self, today_usage: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
@@ -504,8 +523,9 @@ class SettingsStore:
         """오늘 비용 알림 전송 완료 표시 (중복 방지)"""
         if not self.db:
             return
+        today = self._get_today_key()
+        self._alerted.add((today, "cost_alert_sent"))
         try:
-            today = self._get_today_key()
             self.db.collection(DAILY_USAGE_COLLECTION).document(today).set(
                 {"cost_alert_sent": True, "cost_alert_sent_at": datetime.now(timezone.utc).isoformat()},
                 merge=True
@@ -529,8 +549,9 @@ class SettingsStore:
         """오늘 급증 알림 전송 완료 표시 (중복 방지)"""
         if not self.db:
             return
+        today = self._get_today_key()
+        self._alerted.add((today, "spike_alert_sent"))
         try:
-            today = self._get_today_key()
             self.db.collection(DAILY_USAGE_COLLECTION).document(today).set(
                 {"spike_alert_sent": True, "spike_alert_sent_at": datetime.now(timezone.utc).isoformat()},
                 merge=True

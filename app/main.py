@@ -131,12 +131,14 @@ def run_batch():
         logger.info("Starting batch processing...")
 
         # ✅ 시스템 상태 체크 (일시 중지 또는 한도 초과 시 즉시 리턴)
-        from app.services.settings_store import SettingsStore
+        from app.services.settings_store import SettingsStore, USAGE_UNKNOWN
         settings = SettingsStore()
         status = settings.get_system_status()
         if status.get("unknown"):  # 실제 한도·일시 중지 여부를 모르는 채로 진행하지 않는다
             raise BatchStoppedError("저장소에 연결하지 못했습니다")
         enabled, reason = settings.is_system_enabled(status)
+        if reason == USAGE_UNKNOWN:  # 한도 초과가 아니라 저장소 고장
+            raise BatchStoppedError(reason)
         
         if not enabled:
             logger.warning(f"Batch skipped: {reason}")
@@ -498,12 +500,12 @@ def process_single_event(event) -> ProcessedResult:
     else:
         # 신규 메일 → LLM 호출
         # 배치 중 실시간 한도 체크 (병렬 스레드에서 한도 돌파 방지)
-        from app.services.settings_store import SettingsStore
+        from app.services.settings_store import SettingsStore, USAGE_UNKNOWN
         mid_batch_settings = SettingsStore()
         enabled, reason = mid_batch_settings.is_system_enabled()
         if not enabled:
             logger.info(f"[BATCH] Daily limit reached mid-batch, skipping {event.subject[:50] if event.subject else ''}")
-            return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"한도 초과 스킵: {reason}", source=AnalysisSource.RULE), targets=targets, notification_sent=False)
+            return ProcessedResult(event=event, analysis=AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"한도 초과 스킵: {reason}", source=AnalysisSource.RULE), targets=targets, notification_sent=False, held=reason == USAGE_UNKNOWN)
 
         if all_muted:
             # 받는 사람이 모두 직접 끈 유형 → 판단·요약 비용을 쓰지 않는다
@@ -515,14 +517,13 @@ def process_single_event(event) -> ProcessedResult:
             analysis = classifier.classify(event, muted_patterns_for_ai(prefs_by_user, event.sender))
         # LLM 사용량 정보 (결과 객체에 담겨 옴 — 병렬 처리 시 스레드 안전)
         llm_usage = analysis.llm_usage
+        try:
+            _record_llm_usage(llm_usage)  # 돈은 이미 나갔으므로, 뒤에서 무엇이 실패하든 바로 센다
+        except Exception as e:
+            logger.error(f"Usage record failed for {event.message_id[:30]}: {e}")
 
         # ② AI 고장: 저장하지 않고 다음 배치에서 다시 판단. 연속 실패가 한도에 닿으면 안전을 위해 알림.
         if analysis.ai_failed:
-            try:
-                _record_llm_usage(llm_usage)
-            except Exception as e:
-                logger.warning(f"Usage record failed for {event.message_id[:30]}: {e}")
-            llm_usage = None  # 위에서 집계했으므로 아래 저장 단계에서 다시 집계하지 않는다(이중 집계 방지)
             from app.services.learning_store import increment_ai_failure_count
             persisted = increment_ai_failure_count(event.message_id)  # 재시작·다중 인스턴스 대비
             if ai_failure_tracker.record_failure(event.message_id, persisted_count=persisted):
@@ -550,13 +551,9 @@ def process_single_event(event) -> ProcessedResult:
     if overnight and not existing_event:
         analysis.bundle = True
 
-    # Always save snapshot for new events (이미 캐시된 결과를 사용한 경우는 제외)
-    is_new = not state_store.is_processed(event.message_id, "")
-    # existing_event가 있으면 이미 저장된 것이므로 다시 저장하지 않음
-    should_save = (is_new or analysis.category == ImportanceCategory.NOTIFY) and not existing_event
-    logger.info(f"[{event.message_id[:30]}] Snapshot check: is_new={is_new}, category={analysis.category.value}, cached={bool(existing_event)}, should_save={should_save}")
-    
-    if should_save:
+    # 새로 판단한 결과는 다른 일을 하기 전에 바로 저장한다. 그 사이에 저장소를 읽다가 실패하면
+    # 판단이 남지 않아 5분마다 같은 메일에 AI 비용이 다시 든다
+    if not existing_event:
         try:
             from app.services.learning_store import save_email_event_snapshot
             # 토큰 사용량 추출
@@ -588,9 +585,6 @@ def process_single_event(event) -> ProcessedResult:
                 todo=analysis.todo, attachments=event.attachments,
             )
             logger.info(f"[{event.message_id[:30]}] Snapshot save result: {result}, tokens: in={input_tokens}, out={output_tokens}")
-            
-            # ✅ 일일 사용량 업데이트 (LLM 호출이 있었던 경우만, 공식 단가 — app/utils/cost.py)
-            _record_llm_usage(llm_usage)
         except Exception as e:
             logger.warning(f"Snapshot error for {event.message_id[:30]}: {e}")
 

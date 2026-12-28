@@ -17,6 +17,7 @@ import unicodedata
 from typing import Optional, Dict, Any, Tuple, List
 from app.config import Config
 from app.core.business_mail import NOTIFY, UNKNOWN_REVIEW, app_review_kind, is_ad_labeled
+from app.services.settings_store import QUICK
 from app.utils.logger import get_logger
 
 logger = get_logger("learning_store")
@@ -584,6 +585,18 @@ def get_user_decision(user_id: str, sender: str, subject: str, prefs: Optional[L
     return None
 
 
+# 저장소에 적지 못한 판단 결과 {email_id: 내용}. 이 서버가 기억해 두지 않으면 5분마다 같은 메일을 AI가 다시 판단한다
+_unsaved_events: Dict[str, Dict[str, Any]] = {}
+MAX_UNSAVED_EVENTS = 1000
+
+
+def _storable(value: Any) -> Any:
+    """저장소가 거절하는 깨진 글자(반쪽짜리 이모지)를 뺀다. 한 글자 때문에 기록 전체가 저장되지 않으면 안 된다."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "ignore").decode("utf-8")
+    return [_storable(v) for v in value] if isinstance(value, list) else value
+
+
 def save_email_event_snapshot(
     email_id: str,
     subject: str,
@@ -668,7 +681,12 @@ def save_email_event_snapshot(
             doc_data["todo"] = todo
         if attachments:
             doc_data["attachments"] = [name[:200] for name in attachments[:20]]
-        doc_ref.set(doc_data)
+        doc_data = {k: _storable(v) for k, v in doc_data.items()}
+        while len(_unsaved_events) >= MAX_UNSAVED_EVENTS:
+            _unsaved_events.pop(next(iter(_unsaved_events)), None)
+        _unsaved_events[email_id] = doc_data
+        doc_ref.set(doc_data, **QUICK)
+        _unsaved_events.pop(email_id, None)
         logger.debug(f"Saved email event snapshot: {email_id}")
         return True
     except Exception as e:
@@ -708,13 +726,24 @@ def get_email_event(email_id: str) -> Optional[Dict[str, Any]]:
     """
     db = _get_firestore_client()
     if db is None:
+        if Config.LEARNING_ENABLED and Config.FIRESTORE_PROJECT_ID:
+            raise RuntimeError("Firestore에 연결하지 못했습니다")  # '기록 없음'으로 보면 모든 메일을 AI가 다시 판단한다
         return None
     
     try:
         doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id))
         doc = doc_ref.get()
         if doc.exists:
+            _unsaved_events.pop(email_id, None)
             return doc.to_dict()
+        remembered = _unsaved_events.get(email_id)
+        if remembered:  # 판단은 했는데 적지 못한 메일 → 다시 적어 보고, 안 되면 기억한 것을 쓴다
+            try:
+                doc_ref.create(remembered, **QUICK)
+                _unsaved_events.pop(email_id, None)
+            except Exception as e:
+                logger.warning(f"Email event {email_id[:30]} is still only in memory: {e}")
+            return dict(remembered)
         return None
     except Exception as e:
         logger.error(f"Firestore error in get_email_event({email_id}): {e}")
