@@ -26,6 +26,7 @@ import argparse
 import hmac
 import hashlib
 import threading
+import time
 import requests
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -663,43 +664,77 @@ def _may_get_files(user_id: str, channel: str, owner: str, message_id: str) -> b
     return user_id in sent_by_admin or channel in sent_by_admin
 
 
-def _hand_over_attachments(job: dict, host: str) -> None:
-    """[첨부 받기] 작업을 이 서비스의 /send-attachments 호출로 넘긴다.
-
-    Cloud Run은 요청을 처리하는 동안에만 CPU를 준다. 슬랙에는 3초 안에 답해야 하므로 답한 뒤 스레드에서
-    큰 파일을 옮기면 거의 멈춘다 — 따로 요청을 하나 열어 두면 그동안 CPU가 유지된다.
-    """
-    if not os.environ.get("K_SERVICE"):
-        attachment_service.send(**job)
-        return
+def _call_ourselves(body: dict, host: str) -> int:
+    """이 서비스의 /send-attachments를 부르고 응답 번호를 돌려준다."""
     base = Config.INTERNAL_OIDC_AUDIENCE.strip().rstrip("/") or f"https://{host}"  # 내부 키는 정해 둔 우리 주소로만 보낸다
-    try:
-        resp = requests.post(f"{base}/send-attachments", json=job,
-                             headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 500))
-        if resp.status_code == 200:
+    return requests.post(f"{base}/send-attachments", json=body,
+                         headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 510)).status_code
+
+
+HOLD_TRIES, HOLD_WAIT = 4, 0.5  # 붙잡아 두는 요청을 몇 번, 몇 초 간격으로 보내 볼지
+
+
+def _start_attachments(job: dict, host: str) -> None:
+    """[첨부 받기]를 버튼을 받은 이 서버에서 바로 처리한다.
+
+    Cloud Run은 요청을 처리하는 동안에만 CPU를 준다. 슬랙에는 3초 안에 답해야 하므로, 답한 뒤에도 CPU가 유지되게
+    스스로에게 '붙잡아 두는 요청'을 보낸다. 그 요청이 새로 켜지는 다른 서버로 가면(2026-12-28 실측 23초) 다시 보내 보고,
+    끝내 이 서버에 닿지 않으면 여기서는 그만두고 일을 통째로 넘긴다. 다 합쳐 2.5초를 넘지 않는다.
+    """
+    task = attachment_service.start(job)
+    if not task or not os.environ.get("K_SERVICE"):
+        return
+
+    def hold():
+        try:
+            _call_ourselves({"hold": task.id}, host)
+        except Exception as e:
+            logger.warning(f"[SLACK] hold request failed: {type(e).__name__}")
+
+    for _ in range(HOLD_TRIES):
+        threading.Thread(target=hold, daemon=True).start()
+        if task.held.wait(HOLD_WAIT):
             return
-        why = resp.status_code
+    if attachment_service.give_up(task):
+        threading.Thread(target=_hand_over_attachments, args=(job, host, task.notice), daemon=True).start()
+        time.sleep(0.3)  # 넘기는 요청이 출발할 때까지
+    else:
+        task.done.wait(0.5)  # 막 올리는 중이다
+
+
+def _hand_over_attachments(job: dict, host: str, notice: str) -> None:
+    """이 서버를 붙잡아 두지 못했을 때, 일을 통째로 다른 요청에 넘긴다."""
+    try:
+        why = _call_ourselves({**job, "notice": notice}, host)
+        if why == 200:
+            return
     except requests.exceptions.ReadTimeout:
         return  # 저쪽에서 아직 처리 중일 수 있다
     except Exception as e:
         why = type(e).__name__
     # 여기서 직접 보내지 않는다 — 이미 올라간 파일이 두 번 가거나, CPU가 끊겨 말없이 멈출 수 있다
     logger.error(f"[SLACK] /send-attachments failed: {why}")
+    attachment_service.remove_notice(job["channel"], notice)
     attachment_service.say(job["channel"], job["thread_ts"], "첨부파일을 보내는 중 문제가 생겼습니다. 파일이 보이지 않으면 [첨부 받기]를 다시 눌러 주세요.")
 
 
 @app.route('/send-attachments', methods=['POST'])
 def send_attachments():
-    """메일 첨부파일을 카드의 댓글로 올린다 (_hand_over_attachments만 부르는 내부 기능)"""
+    """메일 첨부파일을 카드의 댓글로 올린다 (_call_ourselves만 부르는 내부 기능).
+
+    {"hold": 번호}면 이 서버가 하고 있는 그 일이 끝날 때까지 기다리기만 한다.
+    """
     auth_err = _check_internal_auth()
     if auth_err:
         return auth_err
     data = request.get_json(silent=True) or {}
+    if data.get("hold"):
+        return jsonify({"success": True, "data": {"here": attachment_service.hold(data["hold"])}}), 200
     job = {k: data.get(k) for k in ("message_id", "owner", "channel", "thread_ts", "user_id")}
     if not all(isinstance(v, str) and v for v in job.values()):
         return jsonify({"success": False, "error": "message_id, owner, channel, thread_ts, user_id가 필요합니다"}), 400
     # 실패 이유는 send가 카드 댓글로 알리므로 여기서는 처리했다는 뜻으로 200을 준다
-    return jsonify({"success": True, "data": {"sent": attachment_service.send(**job)}}), 200
+    return jsonify({"success": True, "data": {"sent": attachment_service.send(job, str(data.get("notice") or ""))}}), 200
 
 
 @app.route('/slack/interactive', methods=['POST', 'OPTIONS'])
@@ -722,7 +757,6 @@ def slack_interactive():
     if not timestamp or not slack_signature:
         return '', 403
     # 리플레이 공격 방지: 5분 이내 요청만 허용
-    import time
     if abs(time.time() - float(timestamp)) > 300:
         return '', 403
     sig_basestring = f"v0:{timestamp}:{request.get_data(as_text=True)}"
@@ -938,9 +972,7 @@ def slack_interactive():
                 v = json.loads(action['value'])
                 job = {"message_id": v["message_id"], "owner": v["owner"],
                        "channel": payload["channel"]["id"], "thread_ts": payload["message"]["ts"], "user_id": user_id}
-                worker = threading.Thread(target=_hand_over_attachments, args=(job, request.host))
-                worker.start()
-                worker.join(1.5)  # 넘기는 요청이 출발할 때까지 기다린다 (슬랙 제한 3초 안)
+                _start_attachments(job, request.host)
                 return '', 200
 
             elif action_id == 'mark_as_read_gmail':

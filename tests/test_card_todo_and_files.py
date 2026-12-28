@@ -287,7 +287,7 @@ def test_file_content_is_read_whole():
 # ── [첨부 받기] ─────────────────────────────────────
 class _Client:
     def __init__(self, error=None):
-        self.error, self.done, self.said = error, [], []
+        self.error, self.done, self.said, self.shown = error, [], [], {}
 
     def files_getUploadURLExternal(self, filename, length):
         if self.error:
@@ -299,6 +299,12 @@ class _Client:
 
     def chat_postMessage(self, **k):
         self.said.append(k["text"])
+        ts = f"9.{len(self.said)}"
+        self.shown[ts] = k["text"]
+        return {"ts": ts}
+
+    def chat_delete(self, channel, ts):
+        del self.shown[ts]
 
 
 @pytest.fixture
@@ -318,45 +324,45 @@ def sender(monkeypatch):
 
 
 F = lambda name, size=10: {"name": name, "size": size}
+JOB = {"message_id": "<m@x>", "owner": "o@x", "channel": "D1", "thread_ts": "1.2", "user_id": "U1"}
 
 
 def test_files_arrive_as_one_reply_under_the_card(sender):
     s, c = sender([F("견적서.xlsx"), F("목록.pdf")])
-    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
+    assert s.send(JOB)
     assert len(c.done) == 1 and c.done[0]["channel_id"] == "D1" and c.done[0]["thread_ts"] == "1.2"
     assert [f["title"] for f in c.done[0]["files"]] == ["견적서.xlsx", "목록.pdf"] and c.said == []
 
 
 def test_one_bad_file_does_not_stop_the_rest(sender):
     s, c = sender([F("a.pdf"), F("b.pdf"), F("큰파일.zip", att.MAX_FILE_BYTES + 1)], broken={"a.pdf"})
-    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
+    assert s.send(JOB)
     assert [f["title"] for f in c.done[0]["files"]] == ["b.pdf"] and "a.pdf" in c.said[0] and "큰파일.zip" in c.said[0]
 
 
 def test_reasons_are_told_when_nothing_can_be_sent(sender):
     s, c = sender([F("a.pdf")], error="missing_scope")
-    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "권한" in c.said[0] and not c.done
+    assert not s.send(JOB) and "권한" in c.said[0] and not c.done
     s, c = sender([])
-    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "찾지 못했습니다" in c.said[0]
+    assert not s.send(JOB) and "찾지 못했습니다" in c.said[0]
 
 
 def test_double_click_sends_once(sender):
     s, c = sender([F("a.pdf")])
     started, go = threading.Event(), threading.Event()
-    original = s._send
-    s._send = lambda *a: (started.set(), go.wait(5), original(*a))[-1]
-    first = threading.Thread(target=s.send, args=("<m@x>", "o@x", "D1", "1.2", "U1"))
-    first.start(); started.wait(5)
-    s.send("<m@x>", "o@x", "D1", "1.2", "U1")
-    go.set(); first.join(5)
+    original = s._collect
+    s._collect = lambda *a: (started.set(), go.wait(5), original(*a))[-1]
+    first = s.start(JOB); started.wait(5)
+    assert s.start(JOB) is None and not s.send(JOB, "")
+    go.set(); assert first.done.wait(5)
     assert len(c.done) == 1
-    s.send("<m@x>", "o@x", "D1", "1.2", "U1")
+    s.send(JOB)
     assert len(c.done) == 2, "다 끝난 뒤 다시 누르면 다시 보낸다"
 
 
 def test_only_people_on_the_mailbox_get_files(sender):
     s, c = sender([F("a.pdf")])
-    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U-전담당") and "알림을 받는 분만" in c.said[0] and not c.done
+    assert not s.send({**JOB, "user_id": "U-전담당"}) and "알림을 받는 분만" in c.said[0] and not c.done
 
 
 def test_who_may_get_files(monkeypatch):
@@ -378,11 +384,65 @@ def test_who_may_get_files(monkeypatch):
         main._may_get_files("U1", "D1", "other@x", "m")
 
 
-def test_big_files_say_wait_first(sender):
-    s, c = sender([F("a.pdf", att.SLOW_BYTES + 1)])
-    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "가져오는 중" in c.said[0]
+def _slow(s):
+    """파일을 꺼내는 도중에 멈춰 세운다."""
+    started, go, original = threading.Event(), threading.Event(), s._collect
+    s._collect = lambda *a: (started.set(), go.wait(5), original(*a))[-1]
+    return started, go
+
+
+def test_wait_notice_shows_at_once_and_disappears(sender):
     s, c = sender([F("a.pdf")])
-    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1") and not c.said
+    started, go = _slow(s)
+    task = s.start(JOB); started.wait(5)
+    for _ in range(100):
+        if c.shown: break
+        time.sleep(0.01)
+    assert "가져오는 중" in list(c.shown.values())[0] and not c.done, "파일을 꺼내기 전에 안내부터 보인다"
+    go.set(); assert task.done.wait(5)
+    assert len(c.done) == 1 and not c.shown
+
+
+def test_reason_stays_but_wait_notice_goes(sender):
+    s, c = sender([])
+    task = s.start(JOB); assert task.done.wait(5)
+    assert len(c.shown) == 1 and "찾지 못했습니다" in list(c.shown.values())[0]
+
+
+def test_hold_waits_only_for_work_on_this_server(sender):
+    s, c = sender([F("a.pdf")])
+    started, go = _slow(s)
+    task = s.start(JOB); started.wait(5)
+    t = time.time()
+    assert not s.hold("다른 서버의 일") and time.time() - t < 1 and not task.held.is_set()
+    ended = []
+    waiter = threading.Thread(target=lambda: ended.append(s.hold(task.id))); waiter.start()
+    assert task.held.wait(5) and not ended, "끝날 때까지 요청을 붙잡고 있는다"
+    go.set(); waiter.join(5)
+    assert ended == [True] and len(c.done) == 1
+
+
+@pytest.mark.parametrize("lands_here", [False, True])
+def test_handed_over_work_is_sent_exactly_once(sender, lands_here):
+    """넘긴 일이 다른 서버로 가든, 결국 같은 서버로 돌아오든 한 번만 올린다. 그만둔 쪽은 이유도 말하지 않는다."""
+    s, c = sender([F("a.pdf")])
+    started, go = _slow(s)
+    task = s.start(JOB); started.wait(5)
+    assert s.give_up(task) and not s.give_up(task)
+    other = s if lands_here else sender([F("a.pdf")])[0]
+    other.slack = s.slack
+    go.set()
+    assert other.send(JOB, task.notice) and task.done.wait(5)
+    assert len(c.done) == 1 and not s._busy
+
+
+def test_cannot_give_up_once_files_are_going_up(sender):
+    s, c = sender([F("a.pdf")])
+    going, go, original = threading.Event(), threading.Event(), c.files_completeUploadExternal
+    c.files_completeUploadExternal = lambda **k: (going.set(), go.wait(5), original(**k))
+    task = s.start(JOB); going.wait(5)
+    assert not s.give_up(task), "올리는 중에 넘기면 두 번 간다"
+    go.set(); assert task.done.wait(5) and len(c.done) == 1
 
 
 def test_unreadable_attachment_list_does_not_lose_the_mail(monkeypatch):
@@ -413,10 +473,10 @@ def test_last_review_cases(todo, due, source, want):
 def test_too_many_requests_are_asked_to_come_back(sender):
     """기다리는 요청이 서버 자리를 다 차지하면 다른 버튼까지 멈춘다."""
     s, c = sender([F("a.pdf")])
-    s._busy = {("D", str(i)) for i in range(att.MAX_WAITING)}
-    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "몰려" in c.said[0] and not c.done
-    s._busy.pop()
-    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
+    s._busy = {("D", str(i)): att._Task(("D", str(i))) for i in range(att.MAX_WAITING)}
+    assert not s.send(JOB) and "몰려" in c.said[0] and not c.done
+    s._busy.popitem()
+    assert s.send(JOB)
 
 
 # ── 버튼 → 내부 호출 ────────────────────────────────
@@ -430,9 +490,6 @@ def _press(main, monkeypatch, secret="s", action=None, blocks=()):
     sig = "v0=" + hmac.new(secret.encode(), f"v0:{ts}:{body}".encode(), hashlib.sha256).hexdigest()
     return main.app.test_client().post("/slack/interactive", data=body, content_type="application/x-www-form-urlencoded",
                                        headers={"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": sig})
-
-
-JOB = {"message_id": "<m@x>", "owner": "o@x", "channel": "D1", "thread_ts": "1.2", "user_id": "U1"}
 
 
 @pytest.mark.parametrize("old_card", [False, True])
@@ -465,52 +522,134 @@ def test_turning_alerts_off_and_on_keeps_the_card_and_other_buttons(monkeypatch,
     assert done == ["끔", "켬", "끔"]
 
 
-def test_button_sends_files_to_the_card_that_was_pressed(monkeypatch):
+def test_button_starts_the_work_for_the_card_that_was_pressed(monkeypatch):
     from app import main
     jobs = []
-    monkeypatch.setattr(main.attachment_service, "send", lambda **k: jobs.append(k))
+    monkeypatch.setattr(main.attachment_service, "start", lambda job: jobs.append(job))
     assert _press(main, monkeypatch).status_code == 200 and jobs == [JOB]
 
 
-def test_on_cloud_run_the_work_moves_to_its_own_request(monkeypatch):
+@pytest.fixture
+def cloud(monkeypatch, sender):
+    """Cloud Run 흉내 — 스스로에게 보낸 요청이 몇 번째부터 이 서버에 닿는지 정한다."""
     from app import main
-    calls, direct = [], []
-    monkeypatch.setenv("K_SERVICE", "x")
-    monkeypatch.setattr(Config, "INTERNAL_OIDC_AUDIENCE", "https://our-service/")
-    monkeypatch.setattr(Config, "INTERNAL_API_KEY", "key")
-    monkeypatch.setattr(main.attachment_service, "send", lambda **k: direct.append(k))
-    status = [200]
-    monkeypatch.setattr(main.requests, "post", lambda url, **k: calls.append((url, k["json"], k["headers"])) or SimpleNamespace(status_code=status[0]))
-    _press(main, monkeypatch)
-    assert calls == [("https://our-service/send-attachments", JOB, {"X-Internal-Key": "key"})] and not direct
-    said = []
-    monkeypatch.setattr(main.attachment_service, "say", lambda *a: said.append(a))
-    status[0] = 503
-    _press(main, monkeypatch)
-    assert not direct and said[0][:2] == ("D1", "1.2") and "다시 눌러" in said[0][2], "직접 보내면 두 번 가거나 말없이 멈출 수 있어 댓글로 알린다"
+    monkeypatch.setattr(main, "HOLD_WAIT", 0.1)  # 시험은 5배 빠르게
+
+    def make(lands_from, slow=0.3, status=200):
+        s, c = sender([F("a.pdf")])
+        read = s.get_gmail().read_attachment
+        s.get_gmail().read_attachment = lambda f, o: (time.sleep(slow), read(f, o))[-1]
+        calls = []
+
+        def call(body, host):
+            calls.append(body)
+            if "hold" in body:
+                if len(calls) >= lands_from:
+                    s.hold(body["hold"])
+                return 200
+            if status == 200:
+                other, _ = sender([F("a.pdf")])  # 새로 켜진 다른 서버
+                other.slack = s.slack
+                other.send({k: v for k, v in body.items() if k != "notice"}, body["notice"])
+            return status
+        monkeypatch.setenv("K_SERVICE", "x")
+        monkeypatch.setattr(main, "attachment_service", s)
+        monkeypatch.setattr(main, "_call_ourselves", call)
+        t = time.time()
+        assert _press(main, monkeypatch).status_code == 200
+        return s, c, calls, time.time() - t
+    return make
+
+
+def _until(ok):
+    for _ in range(500):
+        if ok(): return True
+        time.sleep(0.01)
+
+
+def test_answer_is_quick_when_the_request_comes_back_here(cloud):
+    s, c, calls, took = cloud(lands_from=1)
+    assert took < 0.09 and [list(b) for b in calls] == [["hold"]]
+    assert _until(lambda: c.done and not c.shown and not s._busy) and len(c.done) == 1
+
+
+def test_try_again_when_a_request_went_to_a_new_server(cloud):
+    """2026-12-28: 요청이 새로 켜지는 서버로 가서 23초가 걸렸다."""
+    s, c, calls, took = cloud(lands_from=3, slow=0.6)
+    assert 0.19 < took < 0.35 and len(calls) == 3 and all("hold" in b for b in calls)
+    assert _until(lambda: c.done and not c.shown) and len(c.done) == 1
+
+
+@pytest.mark.parametrize("slow", [0.38, 0.39, 0.395, 0.4, 0.405, 0.41, 0.42, 0.8])
+def test_hand_over_when_nothing_comes_back(cloud, slow):
+    s, c, calls, took = cloud(lands_from=99, slow=slow)
+    from app import main
+    assert took < 1.0 and 4 * 0.5 + 0.5 <= 2.5 and main.HOLD_TRIES == 4, "슬랙은 3초 안에 답해야 한다"
+    assert _until(lambda: c.done and not c.shown and not s._busy)
+    time.sleep(0.3)
+    assert len(c.done) == 1, "여기서 그만둔 일과 넘긴 일이 둘 다 올리면 안 된다"
+
+
+def test_failed_hand_over_is_told(cloud):
+    s, c, calls, _ = cloud(lands_from=99, slow=0.8, status=503)
+    assert _until(lambda: any("다시 눌러" in t for t in c.shown.values())) and len(c.shown) == 1 and not c.done
 
 
 def test_timeout_does_not_send_the_same_files_again(monkeypatch):
     from app import main
-    direct = []
-    monkeypatch.setenv("K_SERVICE", "x")
-    monkeypatch.setattr(Config, "INTERNAL_API_KEY", "key")
-    monkeypatch.setattr(main.attachment_service, "send", lambda **k: direct.append(k))
+    said = []
+    monkeypatch.setattr(main.attachment_service, "say", lambda *a: said.append(a))
+    monkeypatch.setattr(main.attachment_service, "start", lambda *a: said.append(a))
     def slow(*a, **k):
         raise main.requests.exceptions.ReadTimeout
     monkeypatch.setattr(main.requests, "post", slow)
-    _press(main, monkeypatch)
-    assert not direct
+    main._hand_over_attachments(JOB, "h", "")
+    assert not said
+
+
+def test_internal_key_goes_only_to_our_address(monkeypatch):
+    from app import main
+    calls = []
+    monkeypatch.setattr(Config, "INTERNAL_OIDC_AUDIENCE", "https://our-service/")
+    monkeypatch.setattr(Config, "INTERNAL_API_KEY", "key")
+    monkeypatch.setattr(main.requests, "post", lambda url, **k: calls.append((url, k["json"], k["headers"])) or SimpleNamespace(status_code=200))
+    assert main._call_ourselves(JOB, "evil.example") == 200
+    assert calls == [("https://our-service/send-attachments", JOB, {"X-Internal-Key": "key"})]
 
 
 def test_internal_endpoint_needs_the_key_and_all_fields(monkeypatch):
     from app import main
+    got = []
     monkeypatch.setattr(Config, "INTERNAL_API_KEY", "key")
-    monkeypatch.setattr(main.attachment_service, "send", lambda **k: True)
+    monkeypatch.setattr(main.attachment_service, "send", lambda job, notice: got.append((job, notice)) or True)
     client, ok = main.app.test_client(), {"X-Internal-Key": "key"}
     assert client.post("/send-attachments", json=JOB).status_code == 401
-    assert client.post("/send-attachments", json={**JOB, "owner": ""}, headers=ok).status_code == 400
-    assert client.post("/send-attachments", json=JOB, headers=ok).get_json() == {"success": True, "data": {"sent": True}}
+    assert client.post("/send-attachments", json={"hold": "x"}).status_code == 401
+    assert client.post("/send-attachments", json={**JOB, "owner": ""}, headers=ok).status_code == 400 and not got
+    assert client.post("/send-attachments", json={**JOB, "notice": "9.1"}, headers=ok).get_json() == {"success": True, "data": {"sent": True}}
+    assert got == [(JOB, "9.1")]
+    assert client.post("/send-attachments", json={"hold": "없는 일"}, headers=ok).get_json() == {"success": True, "data": {"here": False}}
+
+
+def test_server_opens_its_door_only_after_loading_and_makes_no_connection():
+    """부품은 문을 열기 전에 다 읽되, Firestore 연결은 프로세스를 나눈 뒤에만 만든다(미리 만들면 멈출 수 있다)."""
+    import subprocess, sys
+    code = """
+import sys, threading, runpy
+from google.cloud import firestore
+def no(*a, **k): raise AssertionError('미리 연결을 만들면 안 된다')
+firestore.Client.__init__ = no
+runpy.run_path('gunicorn.conf.py')['on_starting'](None)
+assert threading.active_count() == 1
+assert 'app.main' not in sys.modules
+before = set(sys.modules)
+firestore.Client.__init__ = lambda *a, **k: None
+import app.main
+heavy = ('anthropic', 'google.cloud', 'googleapiclient', 'slack_sdk', 'flask', 'httpx', 'pydantic', 'grpc', 'requests')
+print(sorted(m for m in set(sys.modules) - before if m.startswith(heavy)))
+"""
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout.strip().splitlines()[-1] == "[]", r.stdout + r.stderr
 
 
 # ── 저장했다가 다시 보내도 같은 카드 ──────────────────────

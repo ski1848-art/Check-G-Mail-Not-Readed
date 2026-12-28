@@ -264,13 +264,14 @@ class GmailService:
                 return []
             gmail_id = found[0]['id']
         message = messages.get(userId='me', id=gmail_id, format='full').execute()
-        return [{**f, 'gmail_id': gmail_id} for f in self._attachment_parts(message.get('payload', {}))]
+        return [{**f, 'gmail_id': gmail_id, 'messages': messages} for f in self._attachment_parts(message.get('payload', {}))]
 
     def read_attachment(self, file: dict, user_email: str) -> bytes:
         """list_attachments가 돌려준 파일 하나의 내용."""
         data = file.get('data')
         if not data:
-            data = self._get_gmail_client_for_user(user_email).users().messages().attachments().get(
+            messages = file.get('messages') or self._get_gmail_client_for_user(user_email).users().messages()  # 목록을 읽은 연결을 그대로 써서 로그인을 한 번 아낀다
+            data = messages.attachments().get(
                 userId='me', messageId=file['gmail_id'], id=file['attachment_id']).execute()['data']
         return base64.urlsafe_b64decode(data + '=' * (-len(data) % 4))
 

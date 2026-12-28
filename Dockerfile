@@ -29,6 +29,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY app/ ./app/
 COPY config/ ./config/
+COPY gunicorn.conf.py ./
+
+# 파이썬 파일을 미리 풀어 둔다 — python:slim 이미지는 표준 부품의 풀어 둔 파일을 지우고 나와서, 서버가 켜질 때마다 새로 풀었다.
+# 이미지 안의 파일은 바뀌지 않으므로 원본과 비교하지 않게(unchecked-hash) 한다. 풀리지 않는 예제 파일이 섞여 있어도 빌드는 계속한다.
+RUN python -m compileall -q -f --invalidation-mode unchecked-hash /usr/local/lib/python3.11 app || true
 
 # Create empty state file with valid JSON
 RUN echo '{"processed": {}, "last_fetched": null}' > state.json
