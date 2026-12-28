@@ -59,7 +59,7 @@ export async function GET(req: NextRequest) {
     if (!startOfDay) docs = docs.slice(0, limit);
 
     return NextResponse.json(docs.map(doc => {
-      const { summary, ...data } = doc.data(); // 요약에는 인증번호가 들어갈 수 있어 내려주지 않는다(화면도 안 씀)
+      const { summary, todo, ...data } = doc.data(); // 요약·할 일에는 인증번호가 들어갈 수 있어 내려주지 않는다(화면도 안 씀)
       let timestamp = data.timestamp;
       if (timestamp && typeof timestamp.toDate === "function") {
         timestamp = timestamp.toDate().toISOString();

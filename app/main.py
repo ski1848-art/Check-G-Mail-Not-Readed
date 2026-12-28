@@ -28,6 +28,7 @@ import hashlib
 import threading
 import requests
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
@@ -65,7 +66,8 @@ router = Router()                   # 이메일 → Slack 대상 라우팅
 slack_service = SlackService()       # Slack Bot 메시지 전송
 bundle_service = BundleService(state_store, slack_service)  # 새벽 알림·앱 심사 진행 소식 아침에 모아 보내기
 ops_monitor = OpsMonitor(state_store, slack_service)  # 멈춤·메일함 읽기 실패를 운영자에게 알림
-attachment_service = AttachmentService(slack_service, lambda: get_gmail_service())  # [첨부 받기] → 카드 댓글로 파일 전송
+# [첨부 받기] → 카드 댓글로 파일 전송
+attachment_service = AttachmentService(slack_service, lambda: get_gmail_service(), lambda *a: _may_get_files(*a))
 
 from app.utils.ai_retry import AiFailureTracker
 ai_failure_tracker = AiFailureTracker(max_failures=Config.AI_FAILURE_MAX_RETRIES)  # AI 판단 실패 재시도 횟수
@@ -646,24 +648,38 @@ def _send_slack_response(response_url: str, data: dict):
     except Exception as e:
         logger.error(f"[SLACK] response_url POST failed: {e}")
 
+def _may_get_files(user_id: str, channel: str, owner: str, message_id: str) -> bool:
+    """첨부파일을 받아도 되는 사람인지 — 담당에서 빠진 뒤 예전 카드를 눌러 계속 꺼내 가지 못하게 한다."""
+    receivers = {t.target_id for t in router.get_targets(SimpleNamespace(recipients=[], owner=owner))}
+    if receivers & {user_id, channel}:
+        return True
+    from app.services.learning_store import get_email_event
+    return bool((get_email_event(message_id) or {}).get("manually_triggered"))  # 관리자가 [알림 전송]으로 직접 보내 준 메일
+
+
 def _hand_over_attachments(job: dict, host: str) -> None:
     """[첨부 받기] 작업을 이 서비스의 /send-attachments 호출로 넘긴다.
 
     Cloud Run은 요청을 처리하는 동안에만 CPU를 준다. 슬랙에는 3초 안에 답해야 하므로 답한 뒤 스레드에서
     큰 파일을 옮기면 거의 멈춘다 — 따로 요청을 하나 열어 두면 그동안 CPU가 유지된다.
     """
-    if os.environ.get("K_SERVICE") and Config.INTERNAL_API_KEY:
-        try:
-            resp = requests.post(f"https://{host}/send-attachments", json=job,
-                                 headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 500))
-            if resp.status_code == 200:
-                return
-            logger.error(f"[SLACK] /send-attachments returned {resp.status_code}, sending directly")
-        except requests.exceptions.ReadTimeout:
-            return  # 저쪽에서 아직 처리 중일 수 있다 — 여기서 또 보내면 같은 파일이 두 번 간다
-        except Exception as e:
-            logger.error(f"[SLACK] /send-attachments call failed ({type(e).__name__}), sending directly")
-    attachment_service.send(**job)
+    if not os.environ.get("K_SERVICE"):
+        attachment_service.send(**job)
+        return
+    base = Config.INTERNAL_OIDC_AUDIENCE.strip().rstrip("/") or f"https://{host}"  # 내부 키는 정해 둔 우리 주소로만 보낸다
+    try:
+        resp = requests.post(f"{base}/send-attachments", json=job,
+                             headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 500))
+        if resp.status_code == 200:
+            return
+        why = resp.status_code
+    except requests.exceptions.ReadTimeout:
+        return  # 저쪽에서 아직 처리 중일 수 있다
+    except Exception as e:
+        why = type(e).__name__
+    # 여기서 직접 보내지 않는다 — 이미 올라간 파일이 두 번 가거나, CPU가 끊겨 말없이 멈출 수 있다
+    logger.error(f"[SLACK] /send-attachments failed: {why}")
+    attachment_service.say(job["channel"], job["thread_ts"], "첨부파일을 보내는 중 문제가 생겼습니다. 파일이 보이지 않으면 [첨부 받기]를 다시 눌러 주세요.")
 
 
 @app.route('/send-attachments', methods=['POST'])
@@ -673,9 +689,9 @@ def send_attachments():
     if auth_err:
         return auth_err
     data = request.get_json(silent=True) or {}
-    job = {k: data.get(k) for k in ("message_id", "owner", "channel", "thread_ts")}
+    job = {k: data.get(k) for k in ("message_id", "owner", "channel", "thread_ts", "user_id")}
     if not all(isinstance(v, str) and v for v in job.values()):
-        return jsonify({"success": False, "error": "message_id, owner, channel, thread_ts가 필요합니다"}), 400
+        return jsonify({"success": False, "error": "message_id, owner, channel, thread_ts, user_id가 필요합니다"}), 400
     # 실패 이유는 send가 카드 댓글로 알리므로 여기서는 처리했다는 뜻으로 200을 준다
     return jsonify({"success": True, "data": {"sent": attachment_service.send(**job)}}), 200
 
@@ -919,7 +935,7 @@ def slack_interactive():
             elif action_id == 'get_attachments':
                 v = json.loads(action['value'])
                 job = {"message_id": v["message_id"], "owner": v["owner"],
-                       "channel": payload["channel"]["id"], "thread_ts": payload["message"]["ts"]}
+                       "channel": payload["channel"]["id"], "thread_ts": payload["message"]["ts"], "user_id": user_id}
                 worker = threading.Thread(target=_hand_over_attachments, args=(job, request.host))
                 worker.start()
                 worker.join(1.5)  # 넘기는 요청이 출발할 때까지 기다린다 (슬랙 제한 3초 안)

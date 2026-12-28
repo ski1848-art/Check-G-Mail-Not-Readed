@@ -26,7 +26,7 @@ export async function GET(
       .get();
 
     const history = snapshot.docs.map(doc => {
-      const { summary, ...data } = doc.data(); // 요약에는 인증번호가 들어갈 수 있어 내려주지 않는다(화면도 안 씀)
+      const { summary, todo, ...data } = doc.data(); // 요약·할 일에는 인증번호가 들어갈 수 있어 내려주지 않는다(화면도 안 씀)
       const at = data.created_at; // 저장소의 시각 형식은 화면이 읽지 못해 'Invalid Date'로 나왔다
       return { id: doc.id, ...data, created_at: typeof at?.toDate === "function" ? at.toDate().toISOString() : at };
     });

@@ -69,7 +69,8 @@ def build_silence_confirm(sender: Optional[str], subject: Optional[str]) -> dict
     }
 
 
-_RISKY_TODO = re.compile(r"비밀번호|링크|송금|이체|입금|계좌")
+_RISKY_TODO = re.compile(r"비밀번호|링크|송금|이체|입금|계좌|납부|결제(?! ?취소)|카드|상품권|로그인|접속|본인 ?(?:확인|인증)|신분증|설치"
+                         r"|[a-z0-9-]+\.(?:com|net|org|kr|jp|cn|io|me|ly|link|shop|xyz|top)(?![a-z0-9])", re.IGNORECASE)
 
 
 def attachment_line(names: List[str]) -> str:
@@ -89,7 +90,7 @@ def todo_line(todo: str) -> str:
     사칭 메일의 요구가 회사 알림의 지시처럼 보이지 않도록, 비밀번호·링크·돈이 걸린 일에는 주의를 붙인다."""
     from app.utils.text_utils import DUE_SEP
     what, sep, due = escape_mrkdwn(todo).replace("*", "").partition(DUE_SEP)
-    care = " (보낸 주소 먼저 확인)" if _RISKY_TODO.search(what) else ""
+    care = " (보낸 주소 먼저 확인)" if _RISKY_TODO.search(todo) else ""
     return f"*할 일*: {what}" + (f"{sep}*{due}*" if due else "") + care
 
 
@@ -437,7 +438,7 @@ class SlackService:
         ]
 
         if event.attachments:
-            section = {"type": "section", "text": {"type": "mrkdwn", "text": attachment_line(event.attachments)}}
+            section = {"type": "section", "text": {"type": "mrkdwn", "text": attachment_line(event.attachments), "verbatim": True}}
             if self.can_send_files():
                 section["accessory"] = {
                     "type": "button",
@@ -447,8 +448,8 @@ class SlackService:
                 }
             blocks.append(section)
 
-        if analysis.todo:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": todo_line(analysis.todo)}})
+        if analysis.todo:  # verbatim: 메일에서 온 주소가 저절로 눌리는 링크로 바뀌지 않게 한다
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": todo_line(analysis.todo), "verbatim": True}})
 
         # Add AI Summary if available
         if analysis.summary:

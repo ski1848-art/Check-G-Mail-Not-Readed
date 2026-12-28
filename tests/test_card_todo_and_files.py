@@ -59,11 +59,59 @@ def test_due_date_rules(due, source, shown):
     assert split_todo(f"할 일: 회신\n기한: {due}", source)[1] == shown
 
 
-def test_due_already_in_todo_is_not_repeated():
-    assert split_todo("할 일: 12월 9일까지 인보이스 제출\n기한: 12월 9일까지", "12월 9일까지")[1] == "12월 9일까지 인보이스 제출"
+@pytest.mark.parametrize("due,source,shown", [
+    ("12월 18일", "결제에 실패했습니다. The next attempt will be on December 18.", "회신"),      # 다시 시도하는 날
+    ("12월 11일", "민원 내용 확인하기 2026.12.11 위 버튼을 클릭하시면", "회신"),                    # 보낸 날
+    ("5월 1일", "January 안내입니다. 5개 상품을 1일까지", "회신 — 1일까지"),                       # 메일에 없는 달은 뺀다
+    ("5월 1일", "January 안내입니다. 상품 5개, 마감 후 1개", "회신"),                              # 숫자는 있지만 그런 날짜가 없음
+    ("12월 9일", "신청은 1월 9일까지입니다. 12개", "회신"),                                      # 달이 다름
+    ("1월 16일", "「1/16 1:59まで」と変更してください", "회신"),                                  # 고쳐 달라는 문구 속 날짜
+    ("12월 9일", "Kindly provide it by 9th December", "회신 — 12월 9일까지"),
+    ("12월 30일", "payment by the due date 12/30/2026", "회신 — 12월 30일까지"),
+    ("2024년 12월 28일", "입금예정일 : (선입금, 12/28이내)", "회신 — 12월 28일까지"),                # AI가 붙인 연도는 뺀다
+    ("12월 24일", "목요일 까지 (24일) 발행 부탁드립니다. 12월분", "회신 — 24일까지"),
+    ("2027년 1월 31일", "2027年1月31日までに", "회신 — 2027년 1월 31일까지"),
+])
+def test_only_real_deadlines_become_due(due, source, shown):
+    """실제 메일 채점에서 나온 잘못: 마감이 아닌 날짜를 기한으로 붙였다."""
+    assert split_todo(f"할 일: 회신\n기한: {due}", source)[1] == shown
 
 
-@pytest.mark.parametrize("todo", ["필요시 문의", "내용 확인 후 필요 시 승인", "인증번호 입력"])
+def test_due_written_inside_todo_is_moved_to_the_end():
+    assert split_todo("할 일: 12월 9일까지 인보이스 제출\n기한: 12월 9일까지", "12월 9일까지")[1] == "인보이스 제출 — 12월 9일까지"
+
+
+def test_auto_debited_bills_never_say_pay():
+    """자동이체되는 요금을 직접 내면 두 번 낸다."""
+    pay = "할 일: 청구서 확인 후 기한 내 결제\n기한: 없음"
+    assert split_todo(pay, "출금예정일 2026-12-15, CMS 자동납부")[1] is None
+    assert split_todo(pay, "12월 30일까지 결제 부탁드립니다")[1] == "청구서 확인 후 기한 내 결제"
+    assert split_todo("할 일: 결제 수단 변경\n기한: 없음", "자동 결제에 실패했습니다")[1] == "결제 수단 변경"
+
+
+def test_counts_made_by_ai_are_removed_but_the_task_stays():
+    mail = "발송실패로 결제취소 처리 필요합니다"
+    assert split_todo("할 일: 안내된 21개 주문의 결제 취소 처리\n기한: 없음", mail)[1] == "안내된 주문의 결제 취소 처리"
+    assert split_todo("할 일: 주문번호 21개에 대해 결제 취소\n기한: 없음", mail)[1] == "주문번호에 대해 결제 취소"
+    assert split_todo("할 일: 3가지 항목 수정\n기한: 없음", "아래 3가지를 고쳐 주세요")[1] == "3가지 항목 수정"
+
+
+def test_huge_number_in_the_subject_does_not_stop_the_mail():
+    """4,300자리가 넘는 숫자는 int()가 오류를 내 그 메일이 5분마다 실패한다."""
+    assert split_todo("할 일: 회신\n기한: 없음", "9" * 5000)[1] == "회신"
+
+
+def test_due_line_inside_the_summary_stays():
+    text = "• 행사 안내\n• 기한: 12월 30일\n• 셋째 줄\n\n할 일: 없음 (단순 안내)\n기한: 없음"
+    assert split_todo(text, "12월 30일") == ("• 행사 안내\n• 기한: 12월 30일\n• 셋째 줄", None)
+    assert split_todo("할 일: 해당사항 없음\n기한: 없음", "")[1] is None
+
+
+def test_condition_in_the_middle_is_kept():
+    assert split_todo("할 일: 해외 접속 필요 시 신청서 제출\n기한: 없음", "본문")[1] == "해외 접속 필요 시 신청서 제출"
+
+
+@pytest.mark.parametrize("todo", ["필요시 문의", "내용 확인 후 필요 시 승인", "인증번호 입력", "화면에 코드 482913 입력", "인증메일의 링크를 클릭하여 승인", '"아니요" 버튼을 눌러 신고'])
 def test_phrases_that_are_not_tasks_are_dropped(todo):
     assert split_todo(f"할 일: {todo}\n기한: 없음", "본문")[1] is None
 
@@ -114,6 +162,17 @@ def test_mail_text_cannot_become_links_or_mentions():
 def test_risky_todo_tells_to_check_the_sender():
     assert todo_line("변경된 계좌로 송금 — 1월 5일까지") == "*할 일*: 변경된 계좌로 송금 — *1월 5일까지* (보낸 주소 먼저 확인)"
     assert "먼저 확인" not in todo_line("견적서 회신")
+
+
+@pytest.mark.parametrize("todo", ["판매자센터 로그인 후 본인 확인", "카드 정보 재등록", "보안 프로그램 설치", "상품권 구매 후 번호 회신", "naver-pay.top 접속", "회신 — Login.shop까지"])
+def test_requests_typical_of_scams_get_a_caution(todo):
+    assert todo_line(todo).endswith("(보낸 주소 먼저 확인)")
+    assert "확인)" not in todo_line("주문 수량을 정해 회신 — 12월 30일까지")
+
+
+def test_addresses_in_new_lines_do_not_become_links():
+    new = [b for b in _blocks(todo="naver-pay.top 접속", files=["a.com"]) if "할 일" in str(b) or "첨부파일" in str(b)]
+    assert len(new) == 2 and all(b["text"]["verbatim"] for b in new)
 
 
 def test_attachment_line_limits():
@@ -189,6 +248,9 @@ def test_file_content_is_read_whole():
     listed = g.list_attachments("<m1@x>", "team@example.com")
     assert g.read_attachment(listed[0], "team@example.com") == content and got["messageId"] == "g1"
     assert g.read_attachment(listed[2], "team@example.com") == b"hello"
+    assert g.list_attachments("<a@b> OR from:boss", "team@example.com") == [], "검색 조건을 끼워 넣지 못한다"
+    messages.list = None  # Message-ID가 없는 메일은 Gmail 내부 번호로 바로 연다
+    assert [f["gmail_id"] for f in g.list_attachments("19f0abc", "team@example.com")][:1] == ["19f0abc"]
 
 
 # ── [첨부 받기] ─────────────────────────────────────
@@ -217,7 +279,7 @@ def sender(monkeypatch):
             return b"data"
         client = _Client(error)
         gmail = SimpleNamespace(list_attachments=lambda mid, owner: files, read_attachment=read)
-        s = AttachmentService(SimpleNamespace(client=client), lambda: gmail)
+        s = AttachmentService(SimpleNamespace(client=client), lambda: gmail, lambda user, *_: user != "U-전담당")
         s.posts = []
         monkeypatch.setattr(att.requests, "post", lambda url, data, timeout: s.posts.append(url) or SimpleNamespace(raise_for_status=lambda: None))
         return s, client
@@ -229,22 +291,22 @@ F = lambda name, size=10: {"name": name, "size": size}
 
 def test_files_arrive_as_one_reply_under_the_card(sender):
     s, c = sender([F("견적서.xlsx"), F("목록.pdf")])
-    assert s.send("<m@x>", "o@x", "D1", "1.2")
+    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
     assert len(c.done) == 1 and c.done[0]["channel_id"] == "D1" and c.done[0]["thread_ts"] == "1.2"
     assert [f["title"] for f in c.done[0]["files"]] == ["견적서.xlsx", "목록.pdf"] and c.said == []
 
 
 def test_one_bad_file_does_not_stop_the_rest(sender):
     s, c = sender([F("a.pdf"), F("b.pdf"), F("큰파일.zip", att.MAX_FILE_BYTES + 1)], broken={"a.pdf"})
-    assert s.send("<m@x>", "o@x", "D1", "1.2")
+    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
     assert [f["title"] for f in c.done[0]["files"]] == ["b.pdf"] and "a.pdf" in c.said[0] and "큰파일.zip" in c.said[0]
 
 
 def test_reasons_are_told_when_nothing_can_be_sent(sender):
     s, c = sender([F("a.pdf")], error="missing_scope")
-    assert not s.send("<m@x>", "o@x", "D1", "1.2") and "권한" in c.said[0] and not c.done
+    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "권한" in c.said[0] and not c.done
     s, c = sender([])
-    assert not s.send("<m@x>", "o@x", "D1", "1.2") and "찾지 못했습니다" in c.said[0]
+    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "찾지 못했습니다" in c.said[0]
 
 
 def test_double_click_sends_once(sender):
@@ -252,13 +314,39 @@ def test_double_click_sends_once(sender):
     started, go = threading.Event(), threading.Event()
     original = s._send
     s._send = lambda *a: (started.set(), go.wait(5), original(*a))[-1]
-    first = threading.Thread(target=s.send, args=("<m@x>", "o@x", "D1", "1.2"))
+    first = threading.Thread(target=s.send, args=("<m@x>", "o@x", "D1", "1.2", "U1"))
     first.start(); started.wait(5)
-    s.send("<m@x>", "o@x", "D1", "1.2")
+    s.send("<m@x>", "o@x", "D1", "1.2", "U1")
     go.set(); first.join(5)
     assert len(c.done) == 1
-    s.send("<m@x>", "o@x", "D1", "1.2")
+    s.send("<m@x>", "o@x", "D1", "1.2", "U1")
     assert len(c.done) == 2, "다 끝난 뒤 다시 누르면 다시 보낸다"
+
+
+def test_only_people_on_the_mailbox_get_files(sender):
+    s, c = sender([F("a.pdf")])
+    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U-전담당") and "알림을 받는 분만" in c.said[0] and not c.done
+
+
+def test_who_may_get_files(monkeypatch):
+    from app import main
+    from app.services import learning_store
+    record = {}
+    monkeypatch.setattr(main.router, "get_targets", lambda e: [SimpleNamespace(target_id=t) for t in {"team@x": ["U1", "C9"]}.get(e.owner, [])])
+    monkeypatch.setattr(learning_store, "get_email_event", lambda mid: record)
+    assert main._may_get_files("U1", "D1", "team@x", "m") and main._may_get_files("U7", "C9", "team@x", "m"), "담당자, 담당 채널"
+    assert not main._may_get_files("U2", "D2", "team@x", "m") and not main._may_get_files("U1", "D1", "other@x", "m")
+    record["manually_triggered"] = True
+    assert main._may_get_files("U2", "D2", "team@x", "m"), "관리자가 직접 보내 준 메일은 받은 사람이 꺼낼 수 있다"
+
+
+def test_too_many_requests_are_asked_to_come_back(sender):
+    """기다리는 요청이 서버 자리를 다 차지하면 다른 버튼까지 멈춘다."""
+    s, c = sender([F("a.pdf")])
+    s._busy = {("D", str(i)) for i in range(att.MAX_WAITING)}
+    assert not s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "몰려" in c.said[0] and not c.done
+    s._busy.pop()
+    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1")
 
 
 # ── 버튼 → 내부 호출 ────────────────────────────────
@@ -273,7 +361,7 @@ def _press(main, monkeypatch, secret="s"):
                                        headers={"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": sig})
 
 
-JOB = {"message_id": "<m@x>", "owner": "o@x", "channel": "D1", "thread_ts": "1.2"}
+JOB = {"message_id": "<m@x>", "owner": "o@x", "channel": "D1", "thread_ts": "1.2", "user_id": "U1"}
 
 
 def test_button_sends_files_to_the_card_that_was_pressed(monkeypatch):
@@ -287,15 +375,18 @@ def test_on_cloud_run_the_work_moves_to_its_own_request(monkeypatch):
     from app import main
     calls, direct = [], []
     monkeypatch.setenv("K_SERVICE", "x")
+    monkeypatch.setattr(Config, "INTERNAL_OIDC_AUDIENCE", "https://our-service/")
     monkeypatch.setattr(Config, "INTERNAL_API_KEY", "key")
     monkeypatch.setattr(main.attachment_service, "send", lambda **k: direct.append(k))
     status = [200]
     monkeypatch.setattr(main.requests, "post", lambda url, **k: calls.append((url, k["json"], k["headers"])) or SimpleNamespace(status_code=status[0]))
     _press(main, monkeypatch)
-    assert calls == [("https://localhost/send-attachments", JOB, {"X-Internal-Key": "key"})] and not direct
-    status[0] = 500
+    assert calls == [("https://our-service/send-attachments", JOB, {"X-Internal-Key": "key"})] and not direct
+    said = []
+    monkeypatch.setattr(main.attachment_service, "say", lambda *a: said.append(a))
+    status[0] = 503
     _press(main, monkeypatch)
-    assert direct == [JOB], "넘기지 못하면 직접 보낸다"
+    assert not direct and said[0][:2] == ("D1", "1.2") and "다시 눌러" in said[0][2], "직접 보내면 두 번 가거나 말없이 멈출 수 있어 댓글로 알린다"
 
 
 def test_timeout_does_not_send_the_same_files_again(monkeypatch):

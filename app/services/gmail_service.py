@@ -247,11 +247,16 @@ class GmailService:
     def list_attachments(self, message_id: str, user_email: str) -> List[dict]:
         """메일 번호(Message-ID)로 첨부파일 목록을 다시 읽는다. 메일이 없으면 빈 목록."""
         messages = self._get_gmail_client_for_user(user_email).users().messages()
-        found = messages.list(userId='me', q=f'rfc822msgid:{message_id}', maxResults=1, includeSpamTrash=True).execute().get('messages')
-        if not found:
-            return []
-        message = messages.get(userId='me', id=found[0]['id'], format='full').execute()
-        return [{**f, 'gmail_id': found[0]['id']} for f in self._attachment_parts(message.get('payload', {}))]
+        gmail_id = message_id
+        if '@' in message_id or message_id.startswith('<'):  # Message-ID가 없는 메일은 Gmail 내부 번호로 저장돼 있다
+            if re.search(r'\s', message_id):
+                return []  # 번호는 보낸 쪽이 정하는 값이라, 띄어쓰기로 다른 검색 조건을 끼워 넣지 못하게 한다
+            found = messages.list(userId='me', q=f'rfc822msgid:{message_id} -in:spam', maxResults=1, includeSpamTrash=True).execute().get('messages')
+            if not found:
+                return []
+            gmail_id = found[0]['id']
+        message = messages.get(userId='me', id=gmail_id, format='full').execute()
+        return [{**f, 'gmail_id': gmail_id} for f in self._attachment_parts(message.get('payload', {}))]
 
     def read_attachment(self, file: dict, user_email: str) -> bytes:
         """list_attachments가 돌려준 파일 하나의 내용."""
