@@ -38,7 +38,8 @@ class _Task:
         self.id = uuid.uuid4().hex
         self.card = card
         self.notice = notice  # "가져오는 중" 댓글 번호
-        self.committed = False
+        self.committed = False  # 슬랙에 올리기 시작함 — 이제 넘길 수 없다
+        self.gave_up = False
         self.held = threading.Event()  # 붙잡아 두는 요청이 이 서버에 도착했거나, 일이 끝남
         self.done = threading.Event()
 
@@ -71,22 +72,30 @@ class AttachmentService:
         return False
 
     def hold(self, task_id: str) -> bool:
-        """그 일이 이 서버에 있으면 끝날 때까지 기다린다(그동안 CPU가 유지된다). 없으면 바로 False."""
+        """그 일이 이 서버에 있으면 끝날 때까지 기다린다(그동안 CPU가 유지된다). 없으면 바로 False.
+
+        하나만 붙잡고 있으면 되므로 뒤늦게 온 요청은 바로 돌려보낸다 — 카드 하나가 서버 자리 여러 개를 차지하지 않게.
+        """
         with self._lock:
             task = next((t for t in self._busy.values() if t.id == task_id), None)
-        if not task:
-            return False
-        task.held.set()
-        task.done.wait(HOLD_SECONDS)
-        return True
+            already = task and task.held.is_set()
+            if task:
+                task.held.set()
+        if task and not already:
+            task.done.wait(HOLD_SECONDS)
+        return bool(task)
 
-    def give_up(self, task: _Task) -> bool:
-        """아직 슬랙에 올리기 전이면 여기서는 그만둔다. True면 다른 서버에 넘겨도 두 번 가지 않는다."""
+    def give_up(self, task: _Task) -> Optional[str]:
+        """아직 슬랙에 올리기 전이면 여기서는 그만두고 "가져오는 중" 댓글 번호를 돌려준다(아직 안 올라갔으면 빈 글자).
+
+        None이면 이미 올리고 있거나 끝난 일이라 넘기면 안 된다 — 두 번 간다.
+        """
         with self._lock:
             if task.committed or self._busy.get(task.card) is not task:
-                return False
+                return None
             del self._busy[task.card]
-            return True
+            task.gave_up = True
+            return task.notice
 
     def _take(self, job: dict, notice: str = "") -> Optional[_Task]:
         card = (job["channel"], job["thread_ts"])
@@ -195,7 +204,12 @@ class AttachmentService:
             return ""
 
     def _post_notice(self, task: _Task) -> None:
-        task.notice = self.say(*task.card, "첨부파일을 가져오는 중입니다. 잠시만 기다려 주세요.")
+        notice = self.say(*task.card, "첨부파일을 가져오는 중입니다. 잠시만 기다려 주세요.")
+        with self._lock:
+            task.notice = notice
+            too_late = task.gave_up  # 번호를 넘기지 못했으니 여기서 지운다
+        if too_late:
+            self.remove_notice(task.card[0], notice)
 
     def remove_notice(self, channel: str, notice: str) -> None:
         if not notice:

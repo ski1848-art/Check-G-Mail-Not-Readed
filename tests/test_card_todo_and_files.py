@@ -384,6 +384,12 @@ def test_who_may_get_files(monkeypatch):
         main._may_get_files("U1", "D1", "other@x", "m")
 
 
+def _until(ok):
+    for _ in range(500):
+        if ok(): return True
+        time.sleep(0.01)
+
+
 def _slow(s):
     """파일을 꺼내는 도중에 멈춰 세운다."""
     started, go, original = threading.Event(), threading.Event(), s._collect
@@ -418,6 +424,8 @@ def test_hold_waits_only_for_work_on_this_server(sender):
     ended = []
     waiter = threading.Thread(target=lambda: ended.append(s.hold(task.id))); waiter.start()
     assert task.held.wait(5) and not ended, "끝날 때까지 요청을 붙잡고 있는다"
+    t = time.time()
+    assert s.hold(task.id) and time.time() - t < 1, "이미 붙잡고 있으면 자리를 하나 더 차지하지 않는다"
     go.set(); waiter.join(5)
     assert ended == [True] and len(c.done) == 1
 
@@ -428,7 +436,7 @@ def test_handed_over_work_is_sent_exactly_once(sender, lands_here):
     s, c = sender([F("a.pdf")])
     started, go = _slow(s)
     task = s.start(JOB); started.wait(5)
-    assert s.give_up(task) and not s.give_up(task)
+    assert _until(lambda: task.notice) and s.give_up(task) == task.notice and s.give_up(task) is None
     other = s if lands_here else sender([F("a.pdf")])[0]
     other.slack = s.slack
     go.set()
@@ -436,12 +444,55 @@ def test_handed_over_work_is_sent_exactly_once(sender, lands_here):
     assert len(c.done) == 1 and not s._busy
 
 
+def test_finished_old_work_does_not_drop_the_handed_over_one(sender):
+    """그만둔 일이 끝나면서 같은 카드의 새 일을 지우면, 파일도 안내도 없이 끝난다."""
+    s, c = sender([F("a.pdf")])
+    started, go = _slow(s)
+    old = s.start(JOB); started.wait(5)
+    s.give_up(old); started.clear()
+    slow = s._collect  # 새 일은 따로 멈춰 세운다
+    go2 = threading.Event()
+    s._collect = lambda task, job: (started.set(), go2.wait(5), slow(task, job))[-1]
+    sent = []
+    new = threading.Thread(target=lambda: sent.append(s.send(JOB))); new.start(); started.wait(5)
+    go.set(); assert old.done.wait(5) and len(s._busy) == 1
+    go2.set(); new.join(5)
+    assert sent == [True] and len(c.done) == 1
+
+
+def test_late_wait_notice_removes_itself_after_hand_over(sender):
+    s, c = sender([F("a.pdf")])
+    posting, post, original = threading.Event(), threading.Event(), c.chat_postMessage
+    c.chat_postMessage = lambda **k: (posting.set(), post.wait(5), original(**k))[-1]
+    started, go = _slow(s)
+    task = s.start(JOB); posting.wait(5); started.wait(5)
+    assert s.give_up(task) == "", "아직 번호가 없다"
+    go.set(); post.set()
+    assert _until(lambda: c.said and not c.shown) and not c.done
+
+
+def test_wait_notice_is_removed_even_if_the_other_server_is_already_on_it(sender):
+    s, c = sender([F("a.pdf")])
+    started, go = _slow(s)
+    task = s.start(JOB); started.wait(5); _until(lambda: c.shown)
+    extra = s.say("D1", "1.2", "가져오는 중")
+    assert not s.send(JOB, extra) and extra not in c.shown
+    go.set(); assert task.done.wait(5) and len(c.done) == 1
+
+
+def test_failure_at_the_last_step_is_told(sender):
+    s, c = sender([F("a.pdf")])
+    def fail(**k): raise SlackApiError("x", {"error": "channel_not_found"})
+    c.files_completeUploadExternal = fail
+    assert not s.send(JOB) and "올리지 못했습니다" in c.said[0] and not s._busy
+
+
 def test_cannot_give_up_once_files_are_going_up(sender):
     s, c = sender([F("a.pdf")])
     going, go, original = threading.Event(), threading.Event(), c.files_completeUploadExternal
     c.files_completeUploadExternal = lambda **k: (going.set(), go.wait(5), original(**k))
     task = s.start(JOB); going.wait(5)
-    assert not s.give_up(task), "올리는 중에 넘기면 두 번 간다"
+    assert s.give_up(task) is None, "올리는 중에 넘기면 두 번 간다"
     go.set(); assert task.done.wait(5) and len(c.done) == 1
 
 
@@ -535,8 +586,10 @@ def cloud(monkeypatch, sender):
     from app import main
     monkeypatch.setattr(main, "HOLD_WAIT", 0.1)  # 시험은 5배 빠르게
 
-    def make(lands_from, slow=0.3, status=200):
+    def make(lands_from, slow=0.3, status=200, finish=0.0):
         s, c = sender([F("a.pdf")])
+        complete = c.files_completeUploadExternal
+        c.files_completeUploadExternal = lambda **k: (time.sleep(finish), complete(**k))[-1]
         read = s.get_gmail().read_attachment
         s.get_gmail().read_attachment = lambda f, o: (time.sleep(slow), read(f, o))[-1]
         calls = []
@@ -561,12 +614,6 @@ def cloud(monkeypatch, sender):
     return make
 
 
-def _until(ok):
-    for _ in range(500):
-        if ok(): return True
-        time.sleep(0.01)
-
-
 def test_answer_is_quick_when_the_request_comes_back_here(cloud):
     s, c, calls, took = cloud(lands_from=1)
     assert took < 0.09 and [list(b) for b in calls] == [["hold"]]
@@ -580,14 +627,31 @@ def test_try_again_when_a_request_went_to_a_new_server(cloud):
     assert _until(lambda: c.done and not c.shown) and len(c.done) == 1
 
 
-@pytest.mark.parametrize("slow", [0.38, 0.39, 0.395, 0.4, 0.405, 0.41, 0.42, 0.8])
+@pytest.mark.parametrize("slow", [0.28, 0.29, 0.295, 0.3, 0.305, 0.31, 0.32, 0.8])
 def test_hand_over_when_nothing_comes_back(cloud, slow):
     s, c, calls, took = cloud(lands_from=99, slow=slow)
     from app import main
-    assert took < 1.0 and 4 * 0.5 + 0.5 <= 2.5 and main.HOLD_TRIES == 4, "슬랙은 3초 안에 답해야 한다"
+    assert took < 0.6 and main.HOLD_TRIES == 3, "진짜 간격(0.5초)이면 2.5초 — 슬랙은 3초 안에 답해야 한다"
     assert _until(lambda: c.done and not c.shown and not s._busy)
     time.sleep(0.3)
     assert len(c.done) == 1, "여기서 그만둔 일과 넘긴 일이 둘 다 올리면 안 된다"
+
+
+def test_never_hand_over_while_files_are_going_up(cloud):
+    """막 올리는 중이면 넘기지 않고 이 서버를 계속 붙잡아 본다."""
+    s, c, calls, took = cloud(lands_from=4, slow=0.2, finish=0.4)
+    assert len(calls) == 4 and all("hold" in b for b in calls) and took < 0.45
+    assert _until(lambda: c.done and not c.shown and not s._busy) and len(c.done) == 1
+
+
+def test_on_a_local_computer_nothing_is_called(cloud, monkeypatch):
+    from app import main
+    s, c = cloud(lands_from=1)[:2]
+    _until(lambda: c.done and not s._busy)
+    monkeypatch.delenv("K_SERVICE")
+    calls = []
+    monkeypatch.setattr(main, "_call_ourselves", lambda *a: calls.append(a))
+    assert _press(main, monkeypatch).status_code == 200 and _until(lambda: len(c.done) == 2) and not calls
 
 
 def test_failed_hand_over_is_told(cloud):

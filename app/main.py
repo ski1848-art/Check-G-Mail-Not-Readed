@@ -671,7 +671,7 @@ def _call_ourselves(body: dict, host: str) -> int:
                          headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 510)).status_code
 
 
-HOLD_TRIES, HOLD_WAIT = 4, 0.5  # 붙잡아 두는 요청을 몇 번, 몇 초 간격으로 보내 볼지
+HOLD_TRIES, HOLD_WAIT = 3, 0.5  # 붙잡아 두는 요청을 몇 번, 몇 초 간격으로 보내 볼지
 
 
 def _start_attachments(job: dict, host: str) -> None:
@@ -679,7 +679,8 @@ def _start_attachments(job: dict, host: str) -> None:
 
     Cloud Run은 요청을 처리하는 동안에만 CPU를 준다. 슬랙에는 3초 안에 답해야 하므로, 답한 뒤에도 CPU가 유지되게
     스스로에게 '붙잡아 두는 요청'을 보낸다. 그 요청이 새로 켜지는 다른 서버로 가면(2026-12-28 실측 23초) 다시 보내 보고,
-    끝내 이 서버에 닿지 않으면 여기서는 그만두고 일을 통째로 넘긴다. 다 합쳐 2.5초를 넘지 않는다.
+    끝내 이 서버에 닿지 않으면 여기서는 그만두고 일을 통째로 넘긴다. 이미 슬랙에 올리는 중이면 넘기지 않고
+    조금 더 붙잡아 본다. 다 합쳐 2.5초(HOLD_WAIT × 5)를 넘지 않는다.
     """
     task = attachment_service.start(job)
     if not task or not os.environ.get("K_SERVICE"):
@@ -691,15 +692,22 @@ def _start_attachments(job: dict, host: str) -> None:
         except Exception as e:
             logger.warning(f"[SLACK] hold request failed: {type(e).__name__}")
 
-    for _ in range(HOLD_TRIES):
-        threading.Thread(target=hold, daemon=True).start()
-        if task.held.wait(HOLD_WAIT):
-            return
-    if attachment_service.give_up(task):
-        threading.Thread(target=_hand_over_attachments, args=(job, host, task.notice), daemon=True).start()
-        time.sleep(0.3)  # 넘기는 요청이 출발할 때까지
-    else:
-        task.done.wait(0.5)  # 막 올리는 중이다
+    def held(tries: int) -> bool:
+        for _ in range(tries):
+            threading.Thread(target=hold, daemon=True).start()
+            if task.held.wait(HOLD_WAIT):
+                return True
+        return False
+
+    if held(HOLD_TRIES):
+        return
+    notice = attachment_service.give_up(task)
+    if notice is None:
+        held(2)
+        return
+    worker = threading.Thread(target=_hand_over_attachments, args=(job, host, notice), daemon=True)
+    worker.start()
+    worker.join(HOLD_WAIT * 2)  # 넘기는 요청이 확실히 출발할 때까지
 
 
 def _hand_over_attachments(job: dict, host: str, notice: str) -> None:
