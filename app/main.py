@@ -5,7 +5,7 @@ main.py - Flask 애플리케이션 엔트리포인트
   POST /run-batch           - 배치 실행 (Cloud Scheduler가 5분마다 호출)
   POST /trigger-notification - 관리자 수동 알림 전송 + 학습
   POST /block-notification   - 관리자 수동 차단 + 학습
-  POST /slack/interactive    - Slack 버튼 클릭 처리 (알림 차단/해제/읽음 처리)
+  POST /slack/interactive    - Slack 버튼 클릭 처리 (알림 끄기/다시 받기/읽음 처리)
 
 [배치 처리 흐름] (/run-batch)
   1. 시스템 상태 체크 (일시중지/한도초과 시 스킵)
@@ -629,6 +629,11 @@ def process_single_event(event) -> ProcessedResult:
         return ProcessedResult(event=event, analysis=analysis, targets=delivered, notification_sent=True)
     return ProcessedResult(event=event, analysis=analysis, targets=new_targets, notification_sent=False)
 
+def _is_mute_status(block: dict) -> bool:
+    """[알림 끄기]·[다시 알림 받기]를 누른 결과를 적어 둔 줄인지. '알림 차단'은 2026-12-28 이전에 누른 카드에 남아 있는 말."""
+    return block.get('type') == 'context' and any(w in str(block.get('elements')) for w in ('*알림 꺼짐*', '*알림 다시 켜짐*', '*알림 차단'))
+
+
 def _kind_label(sender, subject) -> str:
     """Slack `…` 칸에 넣을 메일 종류 이름 (메일 제목에서 온 글자가 링크로 바뀌거나 칸을 벗어나지 않게)."""
     return escape_mrkdwn(mail_kind_name(sender, subject)).replace("`", "'")
@@ -766,7 +771,7 @@ def slack_interactive():
                             # 저장 실패 시 사용자에게 에러 알림
                             error_data = {
                                 "replace_original": False,
-                                "text": f"⚠️ 알림 차단 저장에 실패했습니다. 잠시 후 다시 시도해주세요. (발신자: {snd})"
+                                "text": f"⚠️ 알림을 끄지 못했습니다. 잠시 후 다시 시도해주세요. (발신자: {snd})"
                             }
                             _send_slack_response(resp_url, error_data)
                             return
@@ -777,16 +782,14 @@ def slack_interactive():
                         new_blocks = []
                         for block in orig_blocks:
                             # 기존 context 블록 중 알림 상태 관련 메시지는 제거 (중복 방지)
-                            if block.get('type') == 'context':
-                                elements = block.get('elements', [])
-                                if elements and ('알림 차단' in str(elements) or '알림 차단 해제됨' in str(elements)):
-                                    continue
+                            if _is_mute_status(block):
+                                continue
                             
                             # 기존 actions 블록을 찾아 내용물만 수정
                             if block.get('type') == 'actions':
                                 new_elements = []
                                 for element in block.get('elements', []):
-                                    # '알림 차단' 버튼만 '다시 알림 받기'로 교체
+                                    # '알림 끄기' 버튼만 '다시 알림 받기'로 교체
                                     if element.get('action_id') == 'silent_forever':
                                         new_elements.append({
                                             "type": "button",
@@ -810,7 +813,7 @@ def slack_interactive():
                                     "elements": [
                                         {
                                             "type": "mrkdwn",
-                                            "text": f"🔕 *알림 차단됨* — `{_kind_label(snd, subj)}` 종류의 메일 알림을 껐습니다. 나에게만 적용됩니다."
+                                            "text": f"🔕 *알림 꺼짐* — `{_kind_label(snd, subj)}` 종류의 메일 알림을 껐습니다. 나에게만 적용됩니다."
                                         }
                                     ]
                                 })
@@ -837,7 +840,7 @@ def slack_interactive():
                     save_user_silent_preference(user_id=user_id, sender=sender, subject=subject)
                     return jsonify({
                         "replace_original": True,
-                        "text": f"🔕 `{sender}` 발신자의 알림을 차단했습니다."
+                        "text": f"🔕 `{sender}`에서 오는 같은 종류의 알림을 껐습니다. 나에게만 적용됩니다."
                     })
 
             elif action_id == 'undo_silent':
@@ -860,20 +863,18 @@ def slack_interactive():
                         new_blocks = []
                         for block in orig_blocks:
                             # 기존 context 블록 중 알림 상태 관련 메시지는 제거 (중복 방지)
-                            if block.get('type') == 'context':
-                                elements = block.get('elements', [])
-                                if elements and ('알림 차단' in str(elements) or '알림 차단 해제됨' in str(elements)):
-                                    continue
+                            if _is_mute_status(block):
+                                continue
                             
                             # 기존 actions 블록을 찾아 내용물만 수정
                             if block.get('type') == 'actions':
                                 new_elements = []
                                 for element in block.get('elements', []):
-                                    # 'Undo' 버튼을 다시 '알림 차단' 버튼으로 복구
+                                    # '다시 알림 받기' 버튼을 '알림 끄기' 버튼으로 복구
                                     if element.get('action_id') == 'undo_silent':
                                         new_elements.append({
                                             "type": "button",
-                                            "text": {"type": "plain_text", "text": "이런 알림 차단"},
+                                            "text": {"type": "plain_text", "text": "알림 끄기"},
                                             "style": "danger",
                                             "value": json.dumps({"sender": snd, "subject": subj}, ensure_ascii=False),  # 한글·일본어 제목 6배 부풀림 방지(2000자 한도)
                                             "action_id": "silent_forever",
@@ -895,7 +896,7 @@ def slack_interactive():
                                     "elements": [
                                         {
                                             "type": "mrkdwn",
-                                            "text": f"✅ *알림 차단 해제됨* — `{_kind_label(snd, subj)}` 종류의 메일 알림을 다시 받습니다."
+                                            "text": f"✅ *알림 다시 켜짐* — `{_kind_label(snd, subj)}` 종류의 메일 알림을 다시 받습니다."
                                         }
                                     ]
                                 })
@@ -920,7 +921,7 @@ def slack_interactive():
                     delete_user_silent_preference(user_id=user_id, sender=sender, subject=subject)
                     return jsonify({
                         "replace_original": True,
-                        "text": f"✅ `{sender}` 발신자의 알림 차단이 해제되었습니다."
+                        "text": f"✅ `{sender}`에서 오는 같은 종류의 알림을 다시 받습니다."
                     })
             
             elif action_id == 'mark_as_read':

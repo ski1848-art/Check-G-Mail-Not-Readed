@@ -159,8 +159,12 @@ def test_todo_sits_right_above_the_ai_summary():
 
 
 def test_download_button_only_when_bot_may_upload():
-    assert "accessory" not in _blocks(files=["a.pdf"], files_allowed=False)[2]
-    button = _blocks(files=["a.pdf"])[2]["accessory"]
+    names = lambda blocks: [b["text"]["text"] for b in blocks[-1]["elements"]]
+    assert names(_blocks(files=["a.pdf"], files_allowed=False)) == names(_blocks()) == ["Gmail 열기", "읽음 처리", "알림 끄기"]
+    blocks = _blocks(files=["a.pdf"])
+    assert names(blocks) == ["Gmail 열기", "첨부 받기", "읽음 처리", "알림 끄기"], "보는 버튼 둘을 앞에, 끄기는 맨 끝에"
+    assert not any("accessory" in b for b in blocks), "줄 옆에 버튼을 두면 칸이 좁아져 파일 이름이 두 줄이 된다"
+    button = blocks[-1]["elements"][1]
     assert button["action_id"] == "get_attachments" and json.loads(button["value"]) == {"message_id": "<m1@x>", "owner": "team@example.com"}
 
 
@@ -184,17 +188,21 @@ def test_addresses_in_new_lines_do_not_become_links():
     assert len(new) == 2 and all(b["text"]["verbatim"] for b in new)
 
 
+def test_name_that_used_to_wrap_is_now_shown_in_full():
+    name = "가나다_가나다라마_가나다라마_가나다_가나다_가나다_가나-2 (1).pdf"  # 옆 버튼에 밀려 두 줄이 되던 길이 (2026-12-28 사용자 지적)
+    assert attachment_line([name]) == f"*첨부파일*: 1개 — {name}"
+
+
 def test_attachment_line_limits():
     line = attachment_line(["가" * 200 + ".xlsx", "b.pdf", "c.pdf", "d.pdf", "e.pdf"])
-    assert line.startswith("*첨부파일*: 5개 — 가") and line.endswith("….xlsx 외 4개") and len(line) < 50
+    assert line.startswith("*첨부파일*: 5개 — 가") and line.endswith("….xlsx 외 4개") and len(line) < 65
     assert attachment_line(["견적서.xlsx", "목록.pdf"]) == "*첨부파일*: 2개 — 견적서.xlsx, 목록.pdf"
-    assert attachment_line(["견적서.xlsx", "가" * 30 + ".pdf", "c.pdf"]) == "*첨부파일*: 3개 — 견적서.xlsx 외 2개"
+    assert attachment_line(["견적서.xlsx", "가" * 40 + ".pdf", "c.pdf"]) == "*첨부파일*: 3개 — 견적서.xlsx 외 2개"
     assert len(attachment_line(["<" * 200] * 20)) < 3000  # Slack 한 칸 한도
 
 
 @pytest.mark.parametrize("name", [
-    "가나다_가나다라마_가나다라마_가나다_가나다_가나다_가나-2 (1).pdf",  # 버튼에 밀려 두 줄이 되던 이름 (2026-12-28 사용자 지적)
-    "가" * 80, "W" * 80 + ".docx", "invoice_statement_for_the_month_of_december_2026.pdf", "20261228" * 9 + ".xlsx", "<&>" * 40 + ".zip"])
+    "가" * 80, "W" * 80 + ".docx", "invoice_statement_for_the_month_of_december_2026_final_version_signed.pdf", "20261228" * 9 + ".xlsx", "<&>" * 40 + ".zip"])
 @pytest.mark.parametrize("others", [0, 1, 25])
 def test_attachment_names_stay_on_one_line(name, others):
     from app.services.slack_service import ATTACHMENT_NAMES_WIDTH, _width
@@ -412,10 +420,11 @@ def test_too_many_requests_are_asked_to_come_back(sender):
 
 
 # ── 버튼 → 내부 호출 ────────────────────────────────
-def _press(main, monkeypatch, secret="s"):
+def _press(main, monkeypatch, secret="s", action=None, blocks=()):
     monkeypatch.setattr(Config, "SLACK_SIGNING_SECRET", secret)
-    payload = {"type": "block_actions", "user": {"id": "U1"}, "channel": {"id": "D1"}, "message": {"ts": "1.2", "blocks": []},
-               "actions": [{"action_id": "get_attachments", "value": json.dumps({"message_id": "<m@x>", "owner": "o@x"})}]}
+    action = action or {"action_id": "get_attachments", "value": json.dumps({"message_id": "<m@x>", "owner": "o@x"})}
+    payload = {"type": "block_actions", "user": {"id": "U1"}, "channel": {"id": "D1"}, "message": {"ts": "1.2", "blocks": list(blocks)},
+               "response_url": "https://slack.example/r", "actions": [action]}
     from urllib.parse import urlencode
     body, ts = urlencode({"payload": json.dumps(payload)}), str(int(time.time()))
     sig = "v0=" + hmac.new(secret.encode(), f"v0:{ts}:{body}".encode(), hashlib.sha256).hexdigest()
@@ -424,6 +433,36 @@ def _press(main, monkeypatch, secret="s"):
 
 
 JOB = {"message_id": "<m@x>", "owner": "o@x", "channel": "D1", "thread_ts": "1.2", "user_id": "U1"}
+
+
+@pytest.mark.parametrize("old_card", [False, True])
+def test_turning_alerts_off_and_on_keeps_the_card_and_other_buttons(monkeypatch, old_card):
+    """[알림 끄기] → [다시 알림 받기] → [알림 끄기]. 이름을 바꾸기 전에 받은 카드의 버튼과 안내 줄도 그대로 이어진다."""
+    from app import main
+    from app.services import learning_store as ls
+    done, sent = [], []
+    monkeypatch.setattr(ls, "save_user_silent_preference", lambda **k: done.append("끔") or True)
+    monkeypatch.setattr(ls, "delete_user_silent_preference", lambda **k: done.append("켬") or True)
+    monkeypatch.setattr(main, "_send_slack_response", lambda url, data: sent.append(data))
+
+    class Now:  # 스레드를 바로 실행
+        def __init__(self, target, args): self.run = lambda: target(*args)
+        def start(self): self.run()
+    monkeypatch.setattr(main.threading, "Thread", Now)
+
+    names = lambda bs: [b["text"]["text"] for b in bs[-1]["elements"]]
+    status = lambda bs: [b["elements"][0]["text"].split("*")[1] for b in bs if b["type"] == "context"]
+    blocks = _blocks("회신", ["a.pdf"])
+    kinds = [b["type"] for b in blocks]
+    if old_card:
+        blocks[-1]["elements"][-1]["text"]["text"] = "이런 알림 차단"
+        blocks.insert(-1, {"type": "context", "elements": [{"type": "mrkdwn", "text": "✅ *알림 차단 해제됨* — `견적` 종류의 메일 알림을 다시 받습니다."}]})
+    for want_name, want_status in (("다시 알림 받기", "알림 꺼짐"), ("알림 끄기", "알림 다시 켜짐"), ("다시 알림 받기", "알림 꺼짐")):
+        assert _press(main, monkeypatch, action=blocks[-1]["elements"][-1], blocks=blocks).status_code == 200
+        blocks = sent[-1]["blocks"]
+        assert names(blocks) == ["Gmail 열기", "첨부 받기", "읽음 처리", want_name] and status(blocks) == [want_status]
+        assert [b["type"] for b in blocks if b["type"] != "context"] == kinds
+    assert done == ["끔", "켬", "끔"]
 
 
 def test_button_sends_files_to_the_card_that_was_pressed(monkeypatch):

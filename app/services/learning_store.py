@@ -213,7 +213,7 @@ def save_user_notify_preferences(user_ids: List[str], sender: str, subject: Opti
     관리자가 [알림 전송]으로 '앞으로도 받기'를 지정했음을 여러 직원에게 한 번에 저장.
     일부 직원만 저장되는 일이 없도록 전부 저장되거나 전부 취소된다.
     문서 이름이 차단과 같아서(사용자+발신자+유형) 같은 유형의 기존 차단은 이 저장으로 풀리고,
-    나중에 직원이 [이런 알림 차단]을 누르면 반대로 차단이 이 지정을 덮어쓴다.
+    나중에 직원이 [알림 끄기]를 누르면 반대로 차단이 이 지정을 덮어쓴다.
     """
     db = _get_firestore_client()
     if db is None:

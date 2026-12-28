@@ -1344,7 +1344,7 @@ def test_card_shape_is_unchanged_except_the_confirm_text():
     blocks = SlackService()._build_blocks(_event("주간 보고", sender="a@x.com"), a)
     assert [b["type"] for b in blocks] == ["header", "section", "section", "actions"]
     buttons = blocks[-1]["elements"]
-    assert [b["text"]["text"] for b in buttons] == ["Gmail 열기", "읽음 처리", "이런 알림 차단"]
+    assert [b["text"]["text"] for b in buttons] == ["Gmail 열기", "읽음 처리", "알림 끄기"]
     assert buttons[2]["confirm"] == build_silence_confirm("a@x.com", "주간 보고")
 
 

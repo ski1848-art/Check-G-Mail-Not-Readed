@@ -9,17 +9,18 @@ slack_service.py - Slack Bot 알림 전송 서비스
   ┌─────────────────────────────────┐
   │ 📧 [메일 제목]                    │  ← header
   │ 보낸사람: xxx / 수신: xxx          │  ← section
-  │ 첨부파일: 2개 — a.pdf  [첨부 받기]  │  ← section (첨부가 있을 때만)
+  │ 첨부파일: 2개 — a.pdf              │  ← section (첨부가 있을 때만)
   │ 할 일: xxx — 12월 30일까지          │  ← section (할 일이 있을 때만)
   │ 📝 AI 핵심 요약                   │  ← section (optional)
-  │ [Gmail 열기] [읽음 처리] [차단]     │  ← actions (interactive buttons)
+  │ [Gmail 열기] [첨부 받기]            │  ← actions (첨부 받기는 첨부가 있을 때만)
+  │ [읽음 처리] [알림 끄기]             │
   └─────────────────────────────────┘
 
 [인터랙티브 버튼]
   - Gmail 열기: URL 버튼 (Gmail 검색 링크)
   - 첨부 받기: get_attachments → 첨부파일을 이 카드의 댓글로 올림 (봇에 files:write 권한이 있을 때만 보임)
   - 읽음 처리: mark_as_read_gmail → Gmail API로 UNREAD 라벨 제거
-  - 이런 알림 차단: silent_forever → 학습 데이터 저장 (발신자+유형 패턴, 누른 본인에게만 적용)
+  - 알림 끄기: silent_forever → 학습 데이터 저장 (발신자+유형 패턴, 누른 본인에게만 적용)
 """
 from typing import List, Optional
 import json
@@ -56,15 +57,15 @@ def mail_kind_name(sender: Optional[str], subject: Optional[str]) -> str:
 
 
 def build_silence_confirm(sender: Optional[str], subject: Optional[str]) -> dict:
-    """[이런 알림 차단]을 눌렀을 때 뜨는 확인창. 무엇이 꺼지는지와 나에게만 적용된다는 점을 보여 준다."""
+    """[알림 끄기]를 눌렀을 때 뜨는 확인창. 무엇이 꺼지는지와 나에게만 적용된다는 점을 보여 준다."""
     cut = lambda s, n: s if len(s) <= n else s[:n - 1] + "…"
     text = (f"보낸 곳: {cut(sender or '알 수 없음', 60)}\n종류: {cut(mail_kind_name(sender, subject), 50)}\n\n"
             "여기서 오는 같은 종류의 메일 알림이 나에게만 꺼집니다. 동료의 알림은 그대로이고, 메일도 메일함에 그대로 옵니다. "
             "되돌리려면 이 알림의 [다시 알림 받기]를 누르세요.")
     return {  # Slack 한도: 제목 100자, 본문 300자
-        "title": {"type": "plain_text", "text": "이런 알림을 나에게만 끌까요?"},
+        "title": {"type": "plain_text", "text": "같은 종류의 알림을 나에게만 끌까요?"},
         "text": {"type": "plain_text", "text": text},
-        "confirm": {"type": "plain_text", "text": "차단"},
+        "confirm": {"type": "plain_text", "text": "끄기"},
         "deny": {"type": "plain_text", "text": "취소"},
     }
 
@@ -73,7 +74,7 @@ _RISKY_TODO = re.compile(r"비밀번호|링크|송금|이체|입금|계좌|납�
                          r"|[a-z0-9-]+\.(?:com|net|org|kr|jp|cn|io|me|ly|link|shop|xyz|top)(?![a-z0-9])", re.IGNORECASE)
 
 
-ATTACHMENT_NAMES_WIDTH = 345  # [첨부 받기] 버튼 왼쪽 칸(약 480px)에서 '첨부파일: 00개 — '를 뺀 한 줄의 폭
+ATTACHMENT_NAMES_WIDTH = 500  # 이름이 차지할 폭. 앞의 '첨부파일: 00개 — '까지 약 600px이라 슬랙 창이 조금 좁아도 한 줄이다
 
 
 def _width(text: str) -> float:
@@ -454,15 +455,7 @@ class SlackService:
         ]
 
         if event.attachments:
-            section = {"type": "section", "text": {"type": "mrkdwn", "text": attachment_line(event.attachments), "verbatim": True}}
-            if self.can_send_files():
-                section["accessory"] = {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "첨부 받기", "emoji": False},
-                    "value": json.dumps({"message_id": event.message_id, "owner": event.owner}, ensure_ascii=False),
-                    "action_id": "get_attachments",
-                }
-            blocks.append(section)
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": attachment_line(event.attachments), "verbatim": True}})
 
         if analysis.todo:  # verbatim: 메일에서 온 주소가 저절로 눌리는 링크로 바뀌지 않게 한다
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": todo_line(analysis.todo), "verbatim": True}})
@@ -493,6 +486,12 @@ class SlackService:
                         "url": gmail_link,
                         "action_id": "open_gmail"
                     },
+                    *([{
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "첨부 받기", "emoji": False},
+                        "value": json.dumps({"message_id": event.message_id, "owner": event.owner}, ensure_ascii=False),
+                        "action_id": "get_attachments",
+                    }] if event.attachments and self.can_send_files() else []),
                     {
                         "type": "button",
                         "text": {
@@ -510,7 +509,7 @@ class SlackService:
                         "type": "button",
                         "text": {
                             "type": "plain_text",
-                            "text": "이런 알림 차단",
+                            "text": "알림 끄기",
                             "emoji": False
                         },
                         "style": "danger",

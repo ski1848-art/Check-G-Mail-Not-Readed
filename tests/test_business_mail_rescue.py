@@ -641,7 +641,7 @@ def test_mail_that_came_while_briefly_blocked_is_not_lost(flow, db, monkeypatch)
     batch = _live(flow, db, monkeypatch)
     flow.users, args = ["U1"], ("U1", "a@x.com", "주간 매출 보고")
     _keep(*args)
-    ls.save_user_silent_preference(*args)              # 실수로 [이런 알림 차단]
+    ls.save_user_silent_preference(*args)              # 실수로 [알림 끄기]
     assert batch([("<m1>", args[2])]) == []
     ls.delete_user_silent_preference(*args)            # [다시 알림 받기]
     assert batch([("<m1>", args[2])]) == ["U1"]

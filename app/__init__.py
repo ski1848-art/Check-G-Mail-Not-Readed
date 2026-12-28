@@ -18,7 +18,7 @@ Gmail에서 수신된 이메일을 AI(Claude Haiku)가 분석하여
 3. Classifier가 규칙 기반 필터 → AI 분석 순서로 중요도 판별
 4. Router가 메일 수신자 → Slack 알림 대상자 매핑
 5. SlackService가 Block Kit 메시지로 알림 전송
-6. 사용자가 Slack에서 "알림 차단" 버튼 클릭 시 학습 데이터 저장
+6. 사용자가 Slack에서 "알림 끄기" 버튼 클릭 시 학습 데이터 저장
 
 [패키지 구조]
 app/
