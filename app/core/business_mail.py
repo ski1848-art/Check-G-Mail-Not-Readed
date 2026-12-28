@@ -213,9 +213,11 @@ def is_bundled(sender: Optional[str], subject: Optional[str]) -> bool:
 # 자정~오전 9시 30분에 온 알림은 아침에 모아 보낸다(app/services/bundle_service.py). 아래 종류만 기다리지 않고 바로 보낸다.
 # 이미 '알림'으로 정해진 메일에만 쓰므로, 여기 걸린다고 무시되던 메일이 살아나지는 않는다.
 # 놓치면 최대 9시간 반을 기다리게 되고, 잘못 걸리면 새벽에 한 번 울린다. 그래서 넓게 잡되 자주 오는 안내·제안만 뺀다.
-# 놓치면 최대 9시간 반을 기다리게 되고, 잘못 걸리면 새벽에 한 번 울린다. 그래서 넓게 잡되 자주 오는 안내·제안만 뺀다.
-# 놓치면 최대 9시간 반을 기다리게 되고, 잘못 걸리면 새벽에 한 번 울린다. 그래서 넓게 잡되 자주 오는 안내·제안만 뺀다.
 _URGENT_KINDS = [
+    # is_verification_code보다 넓다 — 그쪽을 넓히면 무시되던 메일까지 알림이 되므로, 새벽에 바로 보낼지만 여기서 본다
+    ("인증번호", re.compile(
+        r"\b(your|log-?in|sign-?in|access|one-?time|security)\b.{0,20}\b(code|passcode)( is)?\W{0,3}\d{4,8}\b|\b(log-?in|sign-?in|magic) link\b|\byour (log-?in|sign-?in|access) code\b"
+        r"|(로그인|인증|접속)\s*(코드|링크)|일회용\s*(비밀번호|코드|암호)|이메일\s*인증을|\b(verify|confirm) your e-?mail\b|ワンタイム|認証(コード|番号)")),
     ("보안 경고", re.compile(
         r"\b(suspicious|unusual|irregular|unauthori[sz]ed|unrecogni[sz]ed)\b.{0,20}\b(log-?ins?|sign-?ins?|signed in|activit(y|ies)|access|transactions?|charges?)\b"
         r"|\bnew (log-?in|sign-?in)\b|\b(new|unknown|unrecognized) (trusted )?device\b.{0,20}\b(added|signed|logged|detected|log-?in|sign-?in)\b"
@@ -225,16 +227,23 @@ _URGENT_KINDS = [
         r"|password (has been |was )?(changed|reset)\b|\breset your password\b"
         r"|(의심스러운|의심되는|수상한|비정상\s*적?인?|무단).{0,12}(로그인|접속|접근|활동|사용|결제|거래)|(새로운|새|낯선|다른|알\s*수\s*없는)\s*(환경|기기|장소|위치|지역|브라우저|pc).{0,12}(로그인|접속)"
         r"|(로그인|접속)\s*시도|(해외|타\s*지역)\S{0,2}\s*(ip\s*)?(에서\s*)?(로그인|접속)|(계정|아이디)\S{0,2}\s*(잠겼|잠김|잠금)"
-        r"|(비밀번호|패스워드|암호)\S{0,2}\s*(재설정|변경\S{0,2}\s*(됨|되었|됐|완료|알림))|보안\s*(경고|알림|사고)"
-        r"|(해킹|침해\s*사고|(정보|계정|비밀번호|키)\S{0,3}\s*유출)(?!\S{0,2}\s*(방지|예방|대비|교육|차단\s*솔루션))|不正(な)?(アクセス|ログイン|利用)")),
+        r"|(비밀번호|패스워드|암호)\S{0,2}\s*(재설정|초기화|변경\S{0,2}\s*(됨|되었|됐|완료|알림))|보안\s*(경고|알림|사고)"
+        r"|(해킹|침해\s*사고|(정보|계정|비밀번호|키)\S{0,3}\s*유출)(?!\S{0,2}\s*(방지|예방|대비|교육|차단\s*솔루션))|(不正|不審)(な)?(アクセス|ログイン|利用)"
+        r"|(새로|새|이상|처음\s*보는\s*기기(에서|로))\s*(로그인|접속)(?!\s*(화면|페이지|기능|방식|분석))|로그인\s*제한|보호\s*조치"
+        r"|\bused to sign ?in\b|\bsuspicious sign in\b|\b(apple id|account|id)\b.{0,10}\bhas been locked\b|\bnew (public |ssh |api )?key was added\b"
+        r"|(2단계|이중|2차)\s*인증\S{0,2}\s*(해제|비활성)|\b(two-factor|2-step|2fa)\b.{0,25}\b(disabled|turned off|removed)\b"
+        r"|(악성\s*코드|랜섬웨어|바이러스|보안\s*위협)\S{0,2}\s*(감염|감지|발견|탐지)|\bmalware (detected|found)\b|(키|비밀번호|토큰)\S{0,2}\s*노출"
+        r"|(新しい|別の)(デバイス|端末|環境).{0,6}ログイン|パスワード.{0,4}(変更され|再設定)|セキュリティ(警告|通知)")),
     ("결제 문제", re.compile(
         r"\b(payment|billing|charge|transaction|auto-?pay)( method)? (has |was |is |attempt )?(fail(ed|ure)|declined|unsuccessful|rejected|issue|problem|error|past due|overdue|expired)\b"
         r"|\bpayments?\b.{0,40}\b(was|were|is) (unsuccessful|declined|rejected)\b|\b(failed|declined|unsuccessful|overdue|past due) (payment|charge|invoice)\b|\b(invoice|account|balance|payment) is (now )?(past due|overdue)\b"
-        r"|\b(problem|issue|trouble) with your (payment|billing|card)\b|\bcard (has been |was |is )?(declined|expired)\b|\b(update|verify) your (payment|billing|card)\b|\bpayment method\b.{0,20}\b(attention|update|invalid)\b"
+        r"|\b(problem|issue|trouble) with your (payment|billing|card)\b|\bcard (has been |has |was |is )?(declined|expired)\b|\b(update|verify) your (payment|billing|card)\b|\bpayment method\b.{0,20}\b(attention|update|invalid)\b"
         r"|(couldn['’]t|could not|unable to|failed to) (process|charge|collect|complete)\b.{0,20}\b(payment|card)\b|\bpayment (couldn['’]t|could not) be\b|\bsubscription\b.{0,20}\b(couldn['’]t|could not|failed to) (be )?renew"
         r"|(결제|출금|이체|송금|자동\s*납부|카드|청구|충전|지급)\s*(수단|정보|금액)?(에|이|가|을|를)?\s*(실패(?!율)|거절|거부|오류(?!율)|불가|보류|((승인|처리)(이|가|을|를)?\s*)?(되|하)지\s*(않|못))"
         r"|카드.{0,6}승인.{0,4}(거절|실패|되지)|해외\s*승인\s*(거절|실패)|미납|연체|(잔액|비즈머니|캐시|예치금)\S{0,2}\s*(부족|소진)"
-        r"|(決済|お?支払い?).{0,8}(失敗|エラー|できません|できない)|未払い")),
+        r"|(決済|お?支払い?).{0,8}(失敗|エラー|できません|できない|問題)|未払い"
+        r"|\bpayments? (didn['’]t|did not) go through\b|\b(invoice|payment|account) (past due|overdue)\b|\b(credit )?balance is too low\b"
+        r"|결제\S{0,2}\s*(정상적으로\s*)?(완료|처리)(되|하)지\s*(않|못)|카드\s*(유효\s*기간|유효기한)\S{0,2}\s*만료|(비즈머니|크레딧|잔액|캐시)\S{0,2}\s*(모두\s*)?소진")),
     ("긴급", re.compile(
         r"긴급(?!\s*(구좌|모집|특가|할인|세일)|하지\s*않)|(?<!non-)(?<!not )\burgent\b|\bemergency\b|\boutage\b|\bservice (disruption|interruption)\b|\bis (currently )?down\b|至急|緊急|障害(?!者)"
         r"|(?<!발달)(?<!지적)(?<!시각)(?<!청각)(?<!신체)(?<!지체)(?<!정신)(?<!중증)(?<!경증)(?<!수면)(?<!학습)(?<!공황)(?<!섭식)장애(?!인|물|아동|학생|등급|우\b|\s*인식)"
@@ -242,7 +251,9 @@ _URGENT_KINDS = [
         r"|(계정|서비스|액세스|이용|앱|사이트|광고|캠페인|판매|상품|스토어|상점|도메인|호스팅|페이지|정산|출금|지급)\S{0,3}\s*(이|가|은|는)?\s*(일시\s*)?(정지|중지|중단|차단|제한|비활성화|보류)(?!\s*(해제|하는|방법|사항))"
         r"|(도메인|인증서|ssl|호스팅|서버|라이선스)\S{0,3}\s*(이|가)?\s*만료\s*(됨|되었|됐)|\b(domain|certificate|hosting)\b.{0,30}\b(has |is )?expired\b"
         r"|\b(accounts?|access|services?|projects?|campaigns?|ads?|pages?|listings?|store|payouts?|subscription)\b.{0,25}\b(has|have|was|were|is|are|will) (been |be |now )?(suspended|disabled|deactivated|blocked|restricted|paused|terminated|removed|on hold)\b"
-        r"|\b(account|service|ad) (suspended|suspension|disabled|restricted|deactivated)\b")),
+        r"|\b(account|service|ad) (suspended|suspension|disabled|restricted|deactivated)\b"
+        r"|급합니다|급히|[\[(]\s*(급|시급)\s*[\])]|(광고|캠페인)\s*(게재|노출)\S{0,2}\s*(일시\s*)?(중지|중단)|\bads? (have|has) stopped\b|\bservices? (is )?down\b"
+        r"|(사이트|홈페이지|서버|쇼핑몰)\S{0,2}\s*(접속\S{0,2}\s*|응답\S{0,2}\s*|안\s*)(안\s*(됩|돼|되)|되지\s*않|하지\s*않|열)|アカウント.{0,3}停止|サーバー?\s*ダウン")),
 ]
 
 

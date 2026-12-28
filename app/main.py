@@ -122,7 +122,7 @@ def run_batch():
     auth_err = _check_internal_auth()
     if auth_err:
         return auth_err
-    settings, status = None, {}
+    settings, status, user_emails = None, {}, []
     try:
         logger.info("Starting batch processing...")
 
@@ -246,6 +246,8 @@ def run_batch():
     except Exception as e:
         logger.error(f"Batch failed: {e}", exc_info=True)
         ops_monitor.on_failure(settings, status, e)
+        if user_emails:  # 켜져 있고 받는 사람도 확인됐는데 메일함만 못 읽는 날에도 이미 쌓인 묶음은 보낸다
+            _send_due_bundles()
         return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route('/trigger-notification', methods=['POST'])
@@ -349,10 +351,10 @@ def block_notification():
 
         # 1. 학습: 발신자 + 유형 패턴을 차단 리스트에 추가
         if sender and target_ids:
-            type_pattern = extract_email_type_pattern(subject)
-            for tid in target_ids:
-                if tid.startswith('U'):
-                    save_user_silent_preference(user_id=tid, sender=sender, subject=subject, keep_notify=False)
+            saved = [save_user_silent_preference(user_id=tid, sender=sender, subject=subject, keep_notify=False)
+                     for tid in target_ids if tid.startswith('U')]
+            if not all(saved):
+                return jsonify({"status": "error", "message": "차단을 저장하지 못했습니다. 잠시 뒤 다시 눌러 주세요."}), 500
         
         # 2. DB 업데이트 (reason 포함)
         from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id

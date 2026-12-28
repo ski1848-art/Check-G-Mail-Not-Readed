@@ -581,21 +581,26 @@ def test_last_bundle_time(now, expected):
 
 # ── 새벽 알림 ─────────────────────────────────────────────
 URGENT = [
-    ("인증번호", ["055541 is your verification code", "[알리고 문자] 로그인 이중인증 인증번호", "Your Vercel security code: 180185"]),
+    ("인증번호", ["055541 is your verification code", "[알리고 문자] 로그인 이중인증 인증번호", "Your Vercel security code: 180185",
+              "로그인 코드: 482913", "Your code: 482913", "로그인 링크", "Magic link to sign in", "일회용 비밀번호 안내", "Verify your email address", "ワンタイムパスワードのお知らせ"]),
     ("보안 경고", ["Alert:  Suspicious login", "[Action Required] Irregular Activity Detected for Your AWS Access Key", "새로운 환경에서 로그인 되었습니다.",
                 "New sign-in to your OpenAI account", "Security alert: new trusted device added", "[다나와] 개인정보 유출(의심) 사고 관련 안내", "해외 IP에서 로그인 시도가 있었습니다",
                 "[2차 공지] FitCloud 침해사고 관련 통지문", "Your password has been changed", "비밀번호가 변경되었습니다", "不正アクセスのお知らせ",
                 "New device signed in to your Higgsfield AI account", "새 기기로 계정에 로그인했습니다.", "Your account was accessed from a new device", "Google API Key exposed on GitHub",
                 "Your OpenAI API key has been leaked", "평소와 다른 위치에서 로그인", "Apple 계정 암호가 재설정되었습니다.", "Your account has been locked", "계정이 잠겼습니다",
-                "로그인 시도가 차단되었습니다", "Reset your password", "개인정보 유출 사고 및 재발 방지 안내"]),
+                "로그인 시도가 차단되었습니다", "Reset your password", "개인정보 유출 사고 및 재발 방지 안내",
+                "Windows 기기에서 새로 로그인했습니다", "로그인 제한 안내", "Your Apple ID was used to sign in to iCloud on a new device", "2단계 인증이 해제되었습니다", "Two-factor authentication disabled",
+                "악성코드가 감지되었습니다", "API 키가 노출되었습니다", "新しいデバイスからのログイン"]),
     ("결제 문제", ["Payment Method Failure – Campaign Delivery at Risk", "[Supabase] Action Required: Payment Failure And Pending Shutdown", "Your payment was declined",
                 "카드 결제에 실패했습니다", "[카페24] 자동결제 실패 안내", "출금 실패 안내", "카드 승인거절 알림", "Your Supabase invoice is overdue", "$20.00 payment to Supabase was unsuccessful",
                 "Google Ads: 결제가 거부되었습니다", "Your payment could not be processed", "결제를 처리하지 못했습니다", "결제 승인이 되지 않았습니다", "비즈머니 자동충전 실패 안내", "정산 지급 실패 안내",
-                "Action required: update your payment method", "Your subscription could not be renewed", "[카페24] 호스팅 요금 미납 안내", "비즈머니 잔액 부족으로 광고가 중단되었습니다", "お支払い方法のエラー"]),
+                "Action required: update your payment method", "Your subscription could not be renewed", "[카페24] 호스팅 요금 미납 안내", "비즈머니 잔액 부족으로 광고가 중단되었습니다", "お支払い方法のエラー",
+                "Your payment didn't go through", "Invoice past due", "Your card has expired", "결제가 완료되지 않았습니다", "결제가 정상적으로 처리되지 않았습니다", "카드 유효기간 만료 안내", "API 크레딧이 소진되었습니다"]),
     ("긴급", ["[긴급작업공지] LGU+ 휴대폰결제 서비스 작업 시작", "[장애공지] LGU+ 휴대폰결제 간헐적 서비스 장애", "★【至急】差替え修正をお願いします★", "URGENT: Request to Reduce Seats",
              "[조치 필요] Claude API 액세스가 비활성화되었습니다", "Your ad account has been disabled", "서버 다운 알림", "광고 계정이 정지되었습니다", "광고 계정이 제한되었습니다", "Your ad account has been restricted", "Account suspended",
              "서버가 다운되었습니다", "사이트가 먹통입니다", "서비스가 중단되었습니다", "Monitor is DOWN: shop.example.com", "[스마트스토어] 판매 정지 안내", "도메인이 만료되었습니다",
-             "Your Supabase Project mission-bingo has been paused.", "[긴급] 제안서 제출 요청"]),
+             "Your Supabase Project mission-bingo has been paused.", "[긴급] 제안서 제출 요청",
+             "급합니다! 확인 부탁드려요", "[급] 상세페이지 수정 요청", "Google Ads: 광고 게재가 중지되었습니다", "Your ads have stopped running", "서버가 응답하지 않습니다", "사이트 접속이 안됩니다", "アカウントが停止されました"]),
 ]
 CAN_WAIT = [
     "정산금액 입금 완료 안내입니다.", "견적 문의", "11월 세금계산서 발행 안내", "협업 제안 드립니다", "[트렌드쇼퍼 긴급구좌] 협업 제안 드립니다.", "(광고) 긴급 안내", "장애인의 날 기념 안내",
@@ -603,6 +608,7 @@ CAN_WAIT = [
     "Non-urgent update", "긴급하지 않은 일반 안내", "결제 오류율 리포트", "발달장애 교육 안내", "장애물 없는 사무실 만들기", "휴가 신청 승인 거절", "[카카오모먼트] 광고 소재 승인 거절 안내",
     "해킹 방지 솔루션 제안드립니다", "서비스 다운로드 안내", "다른 환경에서 사용 가능한 제품 제안", "개인정보 유출 방지 교육 이수 안내", "광고 정지 해제 안내", "SSL 인증서 만료 예정 안내", "안전한 서비스 이용을 위해 비밀번호를 변경해주세요.", "상품 문의가 등록되었습니다",
     "Your payment was successful", "New device setup guide", "출금 완료 안내", "광고 소재 제한 사항 문의", "Your ad is now live",
+    "쿠폰 코드: 482913 할인 안내", "새 로그인 화면 시안", "랜섬웨어 예방 가이드", "카드 유효기간 등록 안내", "급여 명세서 안내", "지급 완료 안내", "[지급] 11월 정산 내역", "인증서 발급 안내", "새로운 서비스 소개", "광고 게재 안내",
 ]
 
 
@@ -755,6 +761,42 @@ def test_night_mail_waiting_in_the_queue_goes_out_even_over_the_limit(batch, mon
     assert batch.run().json["status"] == "skipped" and batch.slack.messages == [], "관리자가 꺼 두었으면 보내지 않는다"
     state["enabled"] = True
     assert batch.run().json["status"] == "skipped" and len(batch.slack.messages) == 1
+
+
+def test_night_mail_waiting_in_the_queue_goes_out_even_when_no_mailbox_can_be_read(batch, monkeypatch):
+    """9시 30분에 구글 연결이 끊겨 있어도, 새벽에 이미 읽어 둔 알림은 보낸다. 꺼 두었거나 상태를 모르면 보내지 않는다."""
+    batch.users, batch.at = ["U1"], kst(26, 3)
+    batch.events = [_event(at=kst(26, 3))]
+    batch.run()
+    batch.at = kst(26, 9, 30)
+
+    def down():
+        raise RuntimeError("구글 인증 실패")
+    monkeypatch.setattr(batch.main, "get_gmail_service", down)
+    with monkeypatch.context() as m:
+        m.setattr(ss.SettingsStore, "get_system_status", lambda self: {"unknown": True, "enabled": True})
+        assert batch.run().status_code == 500 and batch.slack.messages == []
+    from app.services.routing_store import RoutingStore
+    with monkeypatch.context() as m:
+        m.setattr(RoutingStore, "get_all_monitored_emails", lambda self: [])
+        assert batch.run().status_code == 500 and batch.slack.messages == [], "전원을 꺼 두었거나 목록을 못 읽었다"
+    for _ in range(2):
+        assert batch.run().status_code == 500 and len(batch.slack.messages) == 1
+
+
+def test_block_that_could_not_be_saved_is_not_reported_as_success(world, db):
+    """저장 안 된 차단을 성공이라고 하면, 방금 차단한 메일이 아침 묶음으로 온다."""
+    world.users, world.at = ["U1"], kst(26, 3)
+    world.main.process_single_event(_event(at=kst(26, 3)))
+    client = world.main.app.test_client()
+    db.failing = {("set", "user_feedback")}
+    r = client.post("/block-notification", json={"email_id": "<m1@x>"})
+    assert r.status_code == 500 and "저장하지 못했습니다" in r.json["message"]
+    assert not any(d.get("manually_blocked") for d in db.docs("email_events").values())
+    db.failing = set()
+    assert client.post("/block-notification", json={"email_id": "<m1@x>"}).status_code == 200
+    world.prefs = list(db.docs("user_feedback").values())
+    assert world.bundles.send_due(kst(26, 9, 30)) == 0 and world.slack.messages == []
 
 
 def test_recovery_notice_at_night_says_the_rest_comes_in_the_morning(ops):
