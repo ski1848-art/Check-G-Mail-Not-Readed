@@ -40,7 +40,7 @@
 | `app/core/router.py` | 이메일 → Slack 대상 라우팅 결정 |
 | `app/services/gmail_service.py` | Gmail API 클라이언트 (도메인 위임) |
 | `app/services/slack_service.py` | Slack Bot 메시지 전송 |
-| `app/services/bundle_service.py` | 앱 심사 진행 소식을 쌓아 매일 오전 9시(KST, `BUNDLE_HOUR_KST`)에 사람별 한 통으로 전송 (`bundle_queue`) |
+| `app/services/bundle_service.py` | 새벽(자정~9시 30분) 알림과 앱 심사 진행 소식을 쌓아 매일 오전 9시 30분(KST, `BUNDLE_TIME_KST`)에 사람별 한 통으로 전송 (`bundle_queue`) |
 | `app/services/ops_monitor.py` | 멈춤·한도 초과·메일함 읽기 실패를 운영자에게 DM (`system_control/ops_alerts`, `mailbox_health`) |
 | `app/services/llm_service.py` | Bedrock / Token-Watcher LLM 호출 |
 | `app/services/routing_store.py` | 라우팅 규칙 저장소 (Firestore 또는 JSON) |
@@ -67,14 +67,15 @@ Cloud Scheduler (5분) → POST /run-batch
       → 사람별 지정 확인 [직원 차단 / 관리자가 지정한 '앞으로도 받기']
       → Classifier.classify() [규칙 → AI]
       → Firestore 스냅샷 저장
-      → [앱 심사 진행 소식] bundle_queue에 쌓기 / [그 밖] deliver_once() [claim → Slack 전송 → 보냄 기록]
-  → BundleService.send_due() [오전 9시가 지난 묶음 전송]
+      → [새벽 알림(급한 종류 제외)·앱 심사 진행 소식] bundle_queue에 쌓기 / [그 밖] deliver_once() [claim → Slack 전송 → 보냄 기록]
+  → BundleService.send_due() [오전 9시 30분이 지난 묶음 전송, 새벽에는 보내지 않음]
   → OpsMonitor [멈춤·읽기 실패 운영자 알림]
 ```
 
 > **AI 비용 절감**: 중요도 판단(AI)은 본문 없이 수행하고, 알림 대상(NOTIFY)으로 확정된 메일만 본문으로 요약한다.
 > **업무 메일 살리기**: 규칙 순서는 차단 도메인 → 차단 키워드 → 허용 도메인 → 무조건 알림 키워드 → 인증번호 → 발신 전용 주소의 업무 종류. 종류를 더하거나 뺄 때는 한 달 기록에 대입해 알림 증가량을 먼저 잰다.
-> **앱 심사 메일**: 거절·심사팀 메시지·앱 파일 문제·출시 승인 대기는 바로, 진행 소식만 묶는다. 묶는 것은 `business_mail.py`의 아는 문구뿐이고 처음 보는 문구는 AI가 판단한다.
+> **앱 심사 메일**: 낮에는 거절·심사팀 메시지·앱 파일 문제·출시 승인 대기는 바로, 진행 소식만 묶는다(새벽에는 모두 아침 한 통). 낮에 묶는 것은 `business_mail.py`의 아는 문구뿐이고 처음 보는 문구는 AI가 판단한다.
+> **새벽 알림**: 자정~오전 9시 30분에 오거나 처리되는 알림은 기다렸다가 9시 30분에 한 통으로 간다. 바로 가는 것은 `business_mail.urgent_kind()`가 제목으로 알아본 보안 경고·결제 문제·인증번호·긴급뿐이다. 관리자의 [알림 전송]과 운영자 안내는 새벽에도 바로 간다. 시험에서는 `BundleService._now`로 시각을 고정한다.
 > **두 번 보내기 방지**: Slack 전송은 반드시 `main.deliver_once()`(또는 같은 claim 순서)를 거친다. 전송한 뒤에만 기록하면 배치가 겹칠 때 두 번 간다.
 > **차단은 본인에게만**: AI에게 보여주는 차단 목록에서 '같은 발신자' 것은 뺀다(동료에게 번짐 방지). 목록 전체나 AI 지시문의 문구를 지우면 다른 메일의 판단까지 달라지므로, 바꿀 때는 실제 메일로 전후를 비교한다.
 > **재발 방지**: 일일 한도 외에 월 비용 상한(`MONTHLY_LIMIT_COST_USD`)과 사용량 급증 감지(`SettingsStore.check_usage_spike` — 최근 평균 대비 총비용/통당 비용 급증 시 Slack 알림)를 적용한다.

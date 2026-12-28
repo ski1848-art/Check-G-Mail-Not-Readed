@@ -8,7 +8,7 @@ classifier.py - 이메일 중요도 분류 파이프라인
     - 화이트리스트 도메인 / 무조건 알림 키워드 / 인증번호 → 즉시 NOTIFY (AI 요약은 별도 호출)
     - 발신 전용(no-reply) 주소 → 견적서·계산서 같은 업무 종류는 NOTIFY, 애매하면 AI 판단, 나머지 SILENT
       (종류 목록: app/core/business_mail.py)
-    - 앱 심사(애플) 메일 → 문제·할 일은 즉시 NOTIFY, 진행 소식은 bundle 표시(하루 한 번 모아서 알림, AI 호출 없음)
+    - 앱 심사(애플) 메일 → 문제·할 일은 즉시 NOTIFY(새벽이면 아침에), 진행 소식은 bundle 표시(아침에 모아서 알림, AI 호출 없음)
 
   Step 2: AI 분석 (LLMService.analyze_email)
     - 메일 제목/발신자/스니펫을 Claude에게 전달 (본문은 전달하지 않음)
@@ -161,11 +161,11 @@ class Classifier:
         if business_mail.is_verification_code(subject):
             return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason="인증번호 메일", source=AnalysisSource.RULE)
 
-        # 5. 앱 심사 메일 → 문제·할 일은 바로, 진행 소식은 하루 한 번 모아서 (모으는 메일은 요약도 만들지 않는다)
+        # 5. 앱 심사 메일 → 문제·할 일은 바로, 진행 소식은 아침에 모아서 (모으는 메일은 요약도 만들지 않는다)
         app_review = business_mail.classify_app_review(sender, subject)
         if app_review:
             bundle = app_review[0] == business_mail.BUNDLE
-            reason = f"앱 심사 진행 소식 ({app_review[1]}) — 하루 한 번 모아서 알림" if bundle else f"앱 심사 메일 ({app_review[1]})"
+            reason = f"앱 심사 진행 소식 ({app_review[1]}) — 아침에 모아서 알림" if bundle else f"앱 심사 메일 ({app_review[1]})"
             return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason=reason, source=AnalysisSource.RULE, bundle=bundle)
 
         # 6. 발신 전용(no-reply) 주소 → 업무 종류만 살리고 나머지는 SILENT

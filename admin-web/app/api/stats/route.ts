@@ -4,7 +4,7 @@
  * [반환 데이터]
  *   - totalUsers / activeUsers: 전체/활성 사용자 수
  *   - totalProcessedToday: 오늘 처리된 메일 수 (KST 기준)
- *   - notifiedToday / bundledToday / silencedToday: 바로 알림 / 하루 한 번 모아서 알림 / 무시 건수
+ *   - notifiedToday / bundledToday / silencedToday: 바로 알림 / 아침에 모아서 알림 / 무시 건수
  *   - systemStatus: 시스템 상태 ("Healthy")
  */
 import { NextRequest, NextResponse } from "next/server";

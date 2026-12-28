@@ -143,7 +143,7 @@ export default function EventsPage() {
       
       if (res.ok) {
         if (data.failed > 0) {
-          toast(`${data.sent}명에게 보냈고 ${data.failed}명에게는 보내지 못했습니다. 안 읽은 메일이면 잠시 뒤 자동으로 다시 보냅니다.`, "error");
+          toast(`${data.sent}명에게 보냈고 ${data.failed}명에게는 보내지 못했습니다. 안 읽은 메일이면 자동으로 다시 보냅니다(새벽이면 9시 30분).`, "error");
         } else if (data.sent === 0) {
           toast("이미 모두 받은 메일이라 다시 보내지 않았습니다. 같은 종류의 메일은 앞으로도 알립니다.", "success");
         } else {

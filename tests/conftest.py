@@ -24,6 +24,8 @@ hypothesis 테스트 13건이 기본 deadline(200ms)을 넘겨 DeadlineExceeded�
 import os
 import sys
 
+import pytest
+
 # 이 파일이 app.config보다 먼저 로드된다는 전제를 명시적으로 검증한다.
 # (플러그인 등이 app을 먼저 import하면 아래 환경변수 고정이 소용없어지므로 즉시 알린다.)
 assert "app.config" not in sys.modules, (
@@ -62,3 +64,11 @@ for _key in (
     "AI_FAILURE_MAX_RETRIES",
 ):
     os.environ.pop(_key, None)
+
+
+@pytest.fixture(autouse=True)
+def _daytime(monkeypatch):
+    """새벽에는 알림을 모아 두므로, 시험을 새벽에 돌려도 결과가 같도록 처리 시각을 낮으로 고정한다."""
+    from datetime import datetime, timezone
+    from app.services.bundle_service import BundleService
+    monkeypatch.setattr(BundleService, "_now", staticmethod(lambda: datetime(2026, 12, 25, 3, tzinfo=timezone.utc)))

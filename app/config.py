@@ -15,6 +15,7 @@ Firestore의 동적 설정(system_settings)과 함께 사용됨.
 """
 import os
 import json
+from datetime import time
 from pathlib import Path
 from typing import Dict, List, Any
 from dotenv import load_dotenv
@@ -78,8 +79,8 @@ class Config:
     LLM_PRICE_CACHE_WRITE_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_WRITE_PER_1M", "1.375"))
     LLM_PRICE_CACHE_READ_PER_1M: float = float(os.environ.get("LLM_PRICE_CACHE_READ_PER_1M", "0.11"))
 
-    # 앱 심사 진행 소식을 모아 보내는 시각(한국 시간, 0~23시)
-    BUNDLE_HOUR_KST: int = int(os.environ.get("BUNDLE_HOUR_KST", "9"))
+    # 새벽 알림과 앱 심사 진행 소식을 모아 보내는 시각(한국 시간). 자정부터 이 시각까지 온 알림은 기다렸다가 한 통으로 간다
+    BUNDLE_TIME_KST: time = time.fromisoformat(os.environ.get("BUNDLE_TIME_KST", "09:30"))
 
     # AI 판단이 연속 실패한 메일을 '안전을 위해 알림'으로 넘기기까지의 시도 횟수
     AI_FAILURE_MAX_RETRIES: int = int(os.environ.get("AI_FAILURE_MAX_RETRIES", "3"))

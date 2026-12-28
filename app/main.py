@@ -14,7 +14,7 @@ main.py - Flask 애플리케이션 엔트리포인트
      a. 라우팅 대상자 조회
      b. 중복 체크 (이미 처리된 메일이면 LLM 스킵)
      c. AI 분류 (Classifier) → 규칙 기반 차단 체크
-     d. Slack 알림 전송 (앱 심사 진행 소식은 쌓아 두었다가 하루 한 번 — bundle_service)
+     d. Slack 알림 전송 (새벽 알림과 앱 심사 진행 소식은 쌓아 두었다가 아침에 한 통 — bundle_service)
      e. Firestore에 스냅샷 저장 + 일일 사용량 업데이트
   4. 보낼 차례가 된 묶음 전송
   5. 멈춤·읽기 실패·비용 이상을 운영자에게 알림 (ops_monitor)
@@ -62,7 +62,7 @@ gmail_service = None                 # Gmail API 클라이언트 (lazy init)
 classifier = Classifier()           # 이메일 중요도 분류기 (규칙 + AI)
 router = Router()                   # 이메일 → Slack 대상 라우팅
 slack_service = SlackService()       # Slack Bot 메시지 전송
-bundle_service = BundleService(state_store, slack_service)  # 앱 심사 진행 소식 하루 한 번 모아 보내기
+bundle_service = BundleService(state_store, slack_service)  # 새벽 알림·앱 심사 진행 소식 아침에 모아 보내기
 ops_monitor = OpsMonitor(state_store, slack_service)  # 멈춤·메일함 읽기 실패를 운영자에게 알림
 
 from app.utils.ai_retry import AiFailureTracker
@@ -109,6 +109,14 @@ def _check_internal_auth():
     logger.warning(f"Unauthorized internal API call to {request.path} from {request.remote_addr} ({why})")
     return jsonify({"status": "error", "message": "Unauthorized"}), 401
 
+def _send_due_bundles():
+    """새벽 알림·앱 심사 진행 소식: 보낼 시각이 지난 묶음 전송 (실패하면 대기열에 남아 다음 배치가 다시 보낸다)"""
+    try:
+        if not DRY_RUN:
+            bundle_service.send_due()
+    except Exception as e:
+        logger.error(f"Daily bundle failed, will retry next batch: {e}")
+
 @app.route('/run-batch', methods=['POST'])
 def run_batch():
     auth_err = _check_internal_auth()
@@ -129,6 +137,8 @@ def run_batch():
         if not enabled:
             logger.warning(f"Batch skipped: {reason}")
             ops_monitor.on_skip(settings, status, reason)
+            if status.get("enabled", True):  # 한도 초과여도 이미 알리기로 정한 묶음은 AI 비용 없이 보낼 수 있다
+                _send_due_bundles()
             return jsonify({
                 "status": "skipped",
                 "reason": reason,
@@ -183,12 +193,7 @@ def run_batch():
         else:
             ops_monitor.on_failure(settings, status, BatchStoppedError("처리 기록을 저장하지 못하고 있습니다 (저장소 문제)"))
 
-        # ✅ 앱 심사 진행 소식: 보낼 시각이 지난 묶음 전송 (실패하면 대기열에 남아 다음 배치가 다시 보냄)
-        try:
-            if not DRY_RUN:
-                bundle_service.send_due()
-        except Exception as e:
-            logger.error(f"Daily bundle failed, will retry next batch: {e}")
+        _send_due_bundles()
 
         # ✅ 사용량 기반 알림 — daily_usage를 1회만 읽어 두 알림(한도 근접 + 급증)이 공용
         usage = {}
@@ -339,8 +344,8 @@ def block_notification():
         sender = event_dict.get('from_email')
         subject = event_dict.get('subject')  # 제목도 가져오기
         target_ids = event_dict.get('slack_targets', [])
-        if event_dict.get('bundled'):  # 같은 메일이 다른 메일함에도 와서 묶음을 기다리는 직원까지
-            target_ids = list(dict.fromkeys([*target_ids, *bundle_service.waiting(event_dict.get('email_id') or email_id)]))
+        # 같은 메일이 다른 메일함에도 와서 아침 묶음을 기다리는 직원까지
+        target_ids = list(dict.fromkeys([*target_ids, *bundle_service.waiting(event_dict.get('email_id') or email_id)]))
 
         # 1. 학습: 발신자 + 유형 패턴을 차단 리스트에 추가
         if sender and target_ids:
@@ -421,7 +426,7 @@ def process_single_event(event) -> ProcessedResult:
     4. 사람별 지정 적용: 직원이 Slack에서 차단한 유형은 그 사람만 제외(모두가 차단했으면 AI 판단 생략),
        관리자가 '앞으로도 받기'로 지정한 유형은 AI 판단 없이 알림
     5. Firestore에 이메일 스냅샷 저장 + 일일 사용량 업데이트
-    6. 앱 심사 진행 소식은 하루 한 번 모아 보낼 대기열에 저장
+    6. 새벽에 온 알림(급한 종류 제외)과 앱 심사 진행 소식은 아침에 모아 보낼 대기열에 저장
     7. 중복 알림 방지 후 Slack 전송
     """
     targets = router.get_targets(event)
@@ -528,6 +533,12 @@ def process_single_event(event) -> ProcessedResult:
         if analysis.category == ImportanceCategory.NOTIFY:
             final_targets.append(target)
 
+    # 자정~아침에 온 알림은 급한 종류만 빼고 아침 한 통에 넣는다 (관리자 화면에는 '모아서'로 표시)
+    can_wait = bundle_service.available() and not DRY_RUN
+    overnight = can_wait and analysis.category == ImportanceCategory.NOTIFY and bundle_service.waits_for_morning(event)
+    if overnight and not existing_event:
+        analysis.bundle = True
+
     # Always save snapshot for new events (이미 캐시된 결과를 사용한 경우는 제외)
     is_new = not state_store.is_processed(event.message_id, "")
     # existing_event가 있으면 이미 저장된 것이므로 다시 저장하지 않음
@@ -562,7 +573,7 @@ def process_single_event(event) -> ProcessedResult:
                 llm_cache_write_tokens=cache_write_tokens,
                 muted_only=all_muted,
                 bundled=analysis.bundle,
-                sent_at_once=analysis.bundle and all(decisions.get(t.target_id) == "notify" for t in targets),
+                sent_at_once=analysis.bundle and not overnight and all(decisions.get(t.target_id) == "notify" for t in targets),
             )
             logger.info(f"[{event.message_id[:30]}] Snapshot save result: {result}, tokens: in={input_tokens}, out={output_tokens}")
             
@@ -573,12 +584,12 @@ def process_single_event(event) -> ProcessedResult:
 
     if not final_targets: return ProcessedResult(event=event, analysis=analysis, targets=[], notification_sent=False)
     
-    # 앱 심사 진행 소식은 쌓아 두었다가 하루 한 번 보낸다. '앞으로도 받기'로 지정된 사람에게만 바로 보낸다.
-    # 이미 쌓인 메일은 그 뒤에 생긴 '받기'로 꺼내지 않는다(같은 종류 여러 통이 다음 배치에서 한꺼번에 쏟아진다).
-    if analysis.bundle and bundle_service.available() and not DRY_RUN:
-        at_once = decisions_at(existing_event.get("created_at")) if existing_event else decisions
+    # 새벽 알림과 앱 심사 진행 소식은 쌓아 두었다가 아침에 한 통으로 보낸다. 진행 소식을 '앞으로도 받기'로 지정받은
+    # 사람에게는 낮이면 바로 보낸다.
+    if can_wait and (overnight or analysis.bundle):
+        at_once = {} if overnight else decisions
         later = [t for t in final_targets if at_once.get(t.target_id) != "notify"]
-        bundle_service.queue([t for t in later if not state_store.is_processed(event.message_id, t.target_id)], event)
+        bundle_service.queue([t for t in later if not state_store.is_processed(event.message_id, t.target_id)], event, analysis.summary)
         final_targets = [t for t in final_targets if t not in later]
         if not final_targets: return ProcessedResult(event=event, analysis=analysis, targets=later, notification_sent=False)
     
@@ -591,6 +602,12 @@ def process_single_event(event) -> ProcessedResult:
         and (allow_repeat or not state_store.is_duplicate_by_content(event.sender, event.subject, t.target_id, window_minutes=10))
     ]
     
+    if new_targets and existing_event and can_wait:
+        # 이미 쌓인 메일은 낱장으로 꺼내지 않는다 — 자정 직전에 못 보내 새벽에 쌓인 것, 쌓인 뒤에 '받기'로 지정된 것
+        # (꺼내면 같은 종류 여러 통이 다음 배치에서 한꺼번에 쏟아진다)
+        waiting = bundle_service.waiting(event.message_id)
+        new_targets = [t for t in new_targets if t.target_id not in waiting]
+
     if not new_targets: return ProcessedResult(event=event, analysis=analysis, targets=final_targets, notification_sent=False)
     
     if DRY_RUN:

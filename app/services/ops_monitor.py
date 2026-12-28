@@ -28,6 +28,7 @@ import functools
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from app.services.bundle_service import is_night
 from app.services.settings_store import DEFAULT_COST_ALERT_RECIPIENT, QUICK, SYSTEM_CONTROL_COLLECTION
 from app.services.slack_service import escape_mrkdwn, to_kst
 from app.utils.logger import get_logger
@@ -156,7 +157,7 @@ class OpsMonitor:
             last = _parse(status.get("last_batch_at"))
             self._send_once(settings, self._stop_key("limit", last), "🛑 메일 알림이 멈췄습니다", [
                 f"이유: {escape_mrkdwn(reason)}",
-                f"{wait} 자동으로 다시 시작합니다. 그때까지 직원들에게 메일 알림이 가지 않습니다.",
+                f"{wait} 자동으로 다시 시작합니다. 그때까지 새로 온 메일은 직원들에게 알리지 않습니다.",
                 f"더 일찍 시작하려면 {'한 달 비용' if monthly else '하루'} 한도를 올려야 합니다. 올리면 5분 안에 다시 시작합니다.",
             ])
             self._save(settings, {"skipped_at": self._now().isoformat(), "skip_reason": reason, **({"open": last.isoformat()} if last else {})})
@@ -210,7 +211,7 @@ class OpsMonitor:
         gap = now - since
         if self._send_once(settings, f"recovered:{since:%Y%m%d%H%M}", "✅ 메일 확인이 다시 시작됐습니다", [
             f"{_clock(since)}부터 {_clock(now)}까지 {_length(gap)} 동안 메일을 확인하지 못했습니다.",
-            "그 사이 온 메일 중 아직 안 읽은 것은 지금부터 알립니다." if gap < timedelta(hours=23)
+            f"그 사이 온 메일 중 아직 안 읽은 것은 {'급한 것만 지금, 나머지는 아침에 모아서' if is_night(now) else '지금부터'} 알립니다." if gap < timedelta(hours=23)
             else "온 지 하루가 넘은 메일은 알림이 가지 않으니, 그 기간의 메일은 메일함에서 직접 확인해 주세요.",
         ]):
             self._open = None

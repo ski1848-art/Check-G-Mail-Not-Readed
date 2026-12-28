@@ -215,7 +215,7 @@ export default function SettingsPage() {
             <h3 className="text-lg font-bold flex items-center gap-2 text-green-700 mb-1">
               <ShieldCheck className="h-5 w-5" /> 무조건 알림 키워드
             </h3>
-            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 있으면 AI 판단 없이 바로 알림을 보냅니다. 단, ‘(광고)’ 표시나 아래 차단 키워드가 있는 메일, 블랙리스트 도메인의 메일, 직원이 직접 차단한 메일은 보내지 않습니다.</p>
+            <p className="text-sm text-gray-500 mb-4">제목에 이 키워드가 있으면 AI 판단 없이 알림을 보냅니다. 자정~오전 9시 30분에 온 메일은 보안 경고·결제 문제·인증번호·긴급 메일만 바로 가고, 나머지는 9시 30분에 한 통으로 갑니다. 단, ‘(광고)’ 표시나 아래 차단 키워드가 있는 메일, 블랙리스트 도메인의 메일, 직원이 직접 차단한 메일은 보내지 않습니다.</p>
             <div className="flex gap-2 mb-4">
               <input 
                 placeholder="새 키워드 추가..." 

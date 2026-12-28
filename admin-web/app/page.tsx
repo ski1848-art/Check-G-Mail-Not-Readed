@@ -278,7 +278,7 @@ export default function DashboardPage() {
                       )}
                     </button>
                     <button
-                      onClick={() => setPendingAction({ action: "run_batch", title: "지금 수동으로 실행할까요?", message: "즉시 메일을 조회해 분류·알림을 실행합니다. 이미 처리된 메일은 중복 알림되지 않습니다." })}
+                      onClick={() => setPendingAction({ action: "run_batch", title: "지금 수동으로 실행할까요?", message: "즉시 메일을 조회해 분류·알림을 실행합니다. 이미 처리된 메일은 중복 알림되지 않습니다. 자정~오전 9시 30분에는 급한 메일만 바로 알립니다." })}
                       disabled={actionLoading === "run_batch"}
                       className="btn btn-primary disabled:opacity-50"
                     >

@@ -33,7 +33,7 @@ CONFIG = {
 
 
 def _event(subject, sender="noreply@example.com", mid="<m1@x>"):
-    return GmailEvent(timestamp=datetime(2026, 12, 25), message_id=mid, subject=subject,
+    return GmailEvent(timestamp=datetime(2026, 12, 25, 3), message_id=mid, subject=subject,  # 한국 시간 낮 12시
                       sender=sender, owner="team@example.com", event_type="UNREAD")
 
 

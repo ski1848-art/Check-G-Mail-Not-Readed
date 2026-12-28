@@ -1,7 +1,7 @@
 """
 2026-12-26 개선 회귀 테스트
   1. 같은 알림이 두 번 가지 않게 (보내기 직전 표시)
-  2. 앱 심사 진행 소식을 하루 한 번 모아 보내기
+  2. 새벽 알림(급한 종류 제외)과 앱 심사 진행 소식을 아침에 모아 보내기
   3. 멈춤·메일함 읽기 실패를 운영자에게 알리기
   4. 차단 확인창 문구
 """
@@ -85,6 +85,8 @@ def world(monkeypatch, db, store):
     w.db, w.store, w.slack, w.main = db, store, _Slack(), main
     w.prefs, w.classified = [], []
     w.bundles, w.ops = BundleService(store, w.slack), ops_mod.OpsMonitor(store, w.slack)
+    w.at = kst(25, 20)  # 처리하는 시각 (새벽 규칙이 시험을 돌리는 시각에 따라 달라지지 않게)
+    monkeypatch.setattr(BundleService, "_now", staticmethod(lambda: w.at.astimezone(UTC)))
     monkeypatch.setattr(main, "state_store", store)
     monkeypatch.setattr(main, "slack_service", w.slack)
     monkeypatch.setattr(main, "bundle_service", w.bundles)
@@ -295,27 +297,27 @@ def _fill(world, n=3, at=None, uid="U1", start=0):
         world.main.process_single_event(_event(PROGRESS[i % len(PROGRESS)][0], mid=f"<a{i}@apple>", sender=APPLE, at=(at or kst(25, 20)) + timedelta(minutes=30 * i)))
 
 
-def test_bundle_goes_out_once_at_nine(world):
+def test_bundle_goes_out_once_at_nine_thirty(world):
     _fill(world)
     assert world.slack.cards == [] and len(world.db.docs("bundle_queue")) == 3
     assert all(d["bundled"] for d in world.db.docs("email_events").values())
-    assert world.bundles.send_due(kst(26, 8, 59)) == 0 and world.slack.messages == []
-    assert world.bundles.send_due(kst(26, 9, 0)) == 3
+    assert world.bundles.send_due(kst(26, 9, 29)) == 0 and world.slack.messages == []
+    assert world.bundles.send_due(kst(26, 9, 30)) == 3
     uid, title, blocks = world.slack.messages[0]
     text = blocks[1]["text"]["text"]
-    assert uid == "U1" and title == "앱 심사 소식 모음 3통" and text.startswith(f"*{APP}*")
+    assert uid == "U1" and title == "앱 심사 소식 3통" and text.startswith(f"*📱 {APP}*")
     assert [l.split("  ")[0] for l in text.split("\n")[1:]] == ["• 어제 20:00", "• 어제 20:30", "• 어제 21:00"]
     assert "심사 완료" in text and "rfc822msgid:a0@apple|메일 보기>" in text
     assert world.db.docs("bundle_queue") == {}
     # 아직 안 읽은 메일이라 다음 배치에도 다시 보이지만 또 쌓이거나 가지 않는다
     world.main.process_single_event(_event(PROGRESS[0][0], mid="<a0@apple>", sender=APPLE))
-    assert world.db.docs("bundle_queue") == {} and world.bundles.send_due(kst(27, 9)) == 0 and len(world.slack.messages) == 1
+    assert world.db.docs("bundle_queue") == {} and world.bundles.send_due(kst(27, 9, 30)) == 0 and len(world.slack.messages) == 1
 
 
-def test_mail_after_nine_waits_for_tomorrow(world):
-    _fill(world, 1, at=kst(26, 9, 1))
+def test_mail_after_the_bundle_waits_for_tomorrow(world):
+    _fill(world, 1, at=kst(26, 9, 31))
     assert world.bundles.send_due(kst(26, 23, 50)) == 0
-    assert world.bundles.send_due(kst(27, 9, 4)) == 1
+    assert world.bundles.send_due(kst(27, 9, 34)) == 1
 
 
 def test_repeated_batches_queue_the_same_mail_once(world):
@@ -324,7 +326,7 @@ def test_repeated_batches_queue_the_same_mail_once(world):
     assert len(world.db.docs("bundle_queue")) == 2 and world.slack.cards == [], "U1·U2 한 통씩"
 
 
-def test_server_down_at_nine_or_slack_failure_is_sent_later(world):
+def test_server_down_at_bundle_time_or_slack_failure_is_sent_later(world):
     _fill(world)
     world.slack.fail = {"U1"}
     assert world.bundles.send_due(kst(26, 11)) == 0 and len(world.db.docs("bundle_queue")) == 3
@@ -336,7 +338,7 @@ def test_overlapping_batches_send_one_bundle(world, monkeypatch):
     _fill(world, 5)
     send = world.slack.send_message
     monkeypatch.setattr(world.slack, "send_message", lambda *a: (time.sleep(0.03), send(*a))[1])
-    ts = [threading.Thread(target=world.bundles.send_due, args=(kst(26, 9),)) for _ in range(6)]
+    ts = [threading.Thread(target=world.bundles.send_due, args=(kst(26, 9, 30),)) for _ in range(6)]
     [t.start() for t in ts], [t.join() for t in ts]
     assert len(world.slack.messages) == 1
 
@@ -345,16 +347,16 @@ def test_one_persons_failure_does_not_block_others(world):
     _fill(world, 2, uid="U1")
     _fill(world, 2, uid="U2", start=2)
     world.slack.fail = {"U1"}
-    assert world.bundles.send_due(kst(26, 9)) == 2 and [m[0] for m in world.slack.messages] == ["U2"]
+    assert world.bundles.send_due(kst(26, 9, 30)) == 2 and [m[0] for m in world.slack.messages] == ["U2"]
 
 
 def test_queue_records_left_after_sending_are_not_sent_again(world, db):
     _fill(world)
     db.failing = {("delete", "bundle_queue")}
-    world.bundles.send_due(kst(26, 9))
+    world.bundles.send_due(kst(26, 9, 30))
     db.failing = set()
     _age_claims(db, 60)
-    world.bundles.send_due(kst(26, 9, 5))
+    world.bundles.send_due(kst(26, 9, 35))
     ids = [part for m in world.slack.messages for part in str(m[2]).split("rfc822msgid:")[1:]]
     assert len(ids) == 3 and db.docs("bundle_queue") == {}, "한 통씩만"
 
@@ -362,7 +364,7 @@ def test_queue_records_left_after_sending_are_not_sent_again(world, db):
 def test_unreadable_record_is_not_taken_as_not_sent(world, db):
     """'이미 보냄' 기록을 못 읽었을 때 안 보낸 것으로 여기면 묶음이 다음 날 또 간다."""
     _fill(world, 1)
-    assert world.bundles.send_due(kst(26, 9)) == 1
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1
     db.failing = {("get", PROCESSED)}
     with pytest.raises(Exception):
         world.main.process_single_event(_event(PROGRESS[0][0], mid="<a0@apple>", sender=APPLE))
@@ -373,13 +375,13 @@ def test_bundle_whose_sent_record_could_not_be_saved_is_not_sent_by_another_serv
     """'보냄' 기록만 실패하고 대기열은 지워지면, 다른 서버가 안 읽은 메일을 다시 쌓아 묶음이 또 갔다."""
     _fill(world, 1)
     db.failing = {("set", PROCESSED)}
-    assert world.bundles.send_due(kst(26, 9)) == 1
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1
     db.failing = set()
     other = state_mod.FirestoreStateStore()
     bundles = BundleService(other, world.slack)
     monkeypatch.setattr(world.main, "state_store", other)
     monkeypatch.setattr(world.main, "bundle_service", bundles)
-    for minute in (0, 5, 10):
+    for minute in (30, 35, 40):
         world.main.process_single_event(_event(PROGRESS[0][0], mid="<a0@apple>", sender=APPLE))
         bundles.send_due(kst(26, 9, minute))
     assert len(world.slack.messages) == 1 and db.docs("bundle_queue") == {}
@@ -391,7 +393,7 @@ def test_blocked_or_already_received_while_waiting_is_left_out(world):
     world.prefs.append({"user_id": "U1", "sender": APPLE, "subject_pattern": ls.extract_email_type_pattern(PROGRESS[0][0]),
                         "original_subject": PROGRESS[0][0], "preference": "silent"})
     world.store.mark_processed("<a1@apple>", "U1")
-    assert world.bundles.send_due(kst(26, 9)) == 1
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1
     assert "a2@apple" in str(world.slack.messages) and "a0@apple" not in str(world.slack.messages)
     assert world.db.docs("bundle_queue") == {}
 
@@ -483,9 +485,9 @@ def test_waiting_mails_do_not_pour_out_when_keep_receiving_is_set_later(world):
     assert [d.get("sent_at_once") for d in world.db.docs("email_events").values()].count(True) == 1
 
 
-def test_mail_from_just_before_nine_is_not_held_until_tomorrow(world):
+def test_mail_from_just_before_the_bundle_is_not_held_until_tomorrow(world):
     _fill(world, 1, at=kst(26, 8, 58))
-    assert world.bundles.send_due(kst(26, 9, 3)) == 1
+    assert world.bundles.send_due(kst(26, 9, 33)) == 1
 
 
 def test_person_who_left_the_mailbox_while_waiting_is_left_out(world, monkeypatch):
@@ -494,11 +496,11 @@ def test_person_who_left_the_mailbox_while_waiting_is_left_out(world, monkeypatc
     monkeypatch.setattr(RoutingStore, "get_all_monitored_emails", lambda self: list(routes))
     monkeypatch.setattr(RoutingStore, "get_targets_for_gmail", lambda self, e: [user(u) for u in routes.get(e, [])])
     _fill(world, 1, uid="U1")
-    assert world.bundles.send_due(kst(26, 9)) == 1, "설정을 못 읽었으면(빈 목록) 빼지 않는다"
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1, "설정을 못 읽었으면(빈 목록) 빼지 않는다"
     _fill(world, 2, uid="U1", start=1)
     _fill(world, 1, uid="U2", start=3)
     routes["team@example.com"] = ["U2"]
-    assert world.bundles.send_due(kst(27, 9)) == 1 and world.slack.messages[-1][0] == "U2"
+    assert world.bundles.send_due(kst(27, 9, 30)) == 1 and world.slack.messages[-1][0] == "U2"
     assert world.db.docs("bundle_queue") == {}
 
 
@@ -515,7 +517,7 @@ def test_manual_send_is_marked_as_sent_at_once(world):
     r = world.main.app.test_client().post("/trigger-notification", json={"email_id": "<m1@x>", "learn": False})
     event = next(iter(world.db.docs("email_events").values()))
     assert r.status_code == 200 and event["bundled"] and event["sent_at_once"] and len(world.slack.cards) == 2
-    assert world.bundles.send_due(kst(27, 9)) == 0, "이미 받은 메일은 묶음에서 뺀다"
+    assert world.bundles.send_due(kst(27, 9, 30)) == 0, "이미 받은 메일은 묶음에서 뺀다"
 
 
 def test_queue_failure_is_retried_next_batch(world, db):
@@ -539,7 +541,7 @@ def test_permanently_unreachable_person_is_given_up_after_days(world):
     _fill(world, 2)
     world.slack.fail = {"U1"}
     # 오래 멈췄다 다시 켜진 뒤 첫 전송이 실패해도 버리지 않는다 — 처음 실패한 때부터 잰다
-    first = kst(31, 9)
+    first = kst(31, 9, 30)
     world.bundles.send_due(first)
     world.bundles.send_due(first + timedelta(days=7))
     assert len(world.db.docs("bundle_queue")) == 2
@@ -549,8 +551,8 @@ def test_permanently_unreachable_person_is_given_up_after_days(world):
 
 def test_big_bundle_fits_slack_limits_and_loses_nothing(world):
     _fill(world, 95, at=kst(23, 10))
-    assert world.bundles.send_due(kst(26, 9)) == 95
-    assert [m[1] for m in world.slack.messages] == [f"앱 심사 소식 모음 95통 ({i}/3)" for i in (1, 2, 3)]
+    assert world.bundles.send_due(kst(26, 9, 30)) == 95
+    assert [m[1] for m in world.slack.messages] == [f"앱 심사 소식 95통 ({i}/3)" for i in (1, 2, 3)]
     for _, _, blocks in world.slack.messages:
         assert len(blocks) <= 50 and all(len(b["text"]["text"]) <= 3000 for b in blocks if b["type"] == "section")
     assert str(world.slack.messages).count("메일 보기") == 95
@@ -559,7 +561,7 @@ def test_big_bundle_fits_slack_limits_and_loses_nothing(world):
 def test_same_news_from_several_mailboxes_is_one_line_and_text_is_escaped():
     row = lambda i, m, s=PROGRESS[0][0]: {"message_id": f"<{i}@a>", "sender": APPLE, "subject": s, "received_at": kst(25, 20, m), "owner": f"box{i}@x.com"}
     evil = 'Review of your <https://evil|클릭> & <!channel> (iOS) submission is complete.'
-    _, blocks = build_bundle_message([row(1, 0), row(2, 1), row(3, 30), row(4, 31, evil)], 4, 1, 1, kst(26, 9))
+    _, blocks = build_bundle_message([row(1, 0), row(2, 1), row(3, 30), row(4, 31, evil)], "제목", kst(26, 9, 30))
     text = "\n".join(b["text"]["text"] for b in blocks if b["type"] == "section")
     assert text.count("심사 완료") == 3 and "(2통)" in text
     assert "<https://evil" not in text and "<!channel>" not in text and "&lt;!channel&gt;" in text
@@ -567,14 +569,246 @@ def test_same_news_from_several_mailboxes_is_one_line_and_text_is_escaped():
 
 def test_resubmission_from_the_same_mailbox_keeps_the_last_status():
     row = lambda i, m, status: {"message_id": f"<{i}@a>", "sender": APPLE, "subject": STATUS.format(APP, status), "received_at": kst(25, 15, m), "owner": "a@x.com"}
-    _, blocks = build_bundle_message([row(1, 0, "Waiting for Review"), row(2, 3, "Developer Rejected"), row(3, 6, "Waiting for Review")], 3, 1, 1, kst(26, 9))
+    _, blocks = build_bundle_message([row(1, 0, "Waiting for Review"), row(2, 3, "Developer Rejected"), row(3, 6, "Waiting for Review")], "제목", kst(26, 9, 30))
     lines = blocks[1]["text"]["text"].split("\n")
     assert "15:06" in lines[-1] and "심사 대기" in lines[-1]
 
 
-@pytest.mark.parametrize("now,expected", [(kst(26, 9), kst(26, 9)), (kst(26, 8, 59), kst(25, 9)), (kst(26, 0, 1), kst(25, 9)), (kst(26, 23), kst(26, 9))])
+@pytest.mark.parametrize("now,expected", [(kst(26, 9, 30), kst(26, 9, 30)), (kst(26, 9, 29), kst(25, 9, 30)), (kst(26, 0, 1), kst(25, 9, 30)), (kst(26, 23), kst(26, 9, 30))])
 def test_last_bundle_time(now, expected):
     assert last_bundle_time(now.astimezone(UTC)) == expected
+
+
+# ── 새벽 알림 ─────────────────────────────────────────────
+URGENT = [
+    ("인증번호", ["055541 is your verification code", "[알리고 문자] 로그인 이중인증 인증번호", "Your Vercel security code: 180185"]),
+    ("보안 경고", ["Alert:  Suspicious login", "[Action Required] Irregular Activity Detected for Your AWS Access Key", "새로운 환경에서 로그인 되었습니다.",
+                "New sign-in to your OpenAI account", "Security alert: new trusted device added", "[다나와] 개인정보 유출(의심) 사고 관련 안내", "해외 IP에서 로그인 시도가 있었습니다",
+                "[2차 공지] FitCloud 침해사고 관련 통지문", "Your password has been changed", "비밀번호가 변경되었습니다", "不正アクセスのお知らせ",
+                "New device signed in to your Higgsfield AI account", "새 기기로 계정에 로그인했습니다.", "Your account was accessed from a new device", "Google API Key exposed on GitHub",
+                "Your OpenAI API key has been leaked", "평소와 다른 위치에서 로그인", "Apple 계정 암호가 재설정되었습니다.", "Your account has been locked", "계정이 잠겼습니다",
+                "로그인 시도가 차단되었습니다", "Reset your password", "개인정보 유출 사고 및 재발 방지 안내"]),
+    ("결제 문제", ["Payment Method Failure – Campaign Delivery at Risk", "[Supabase] Action Required: Payment Failure And Pending Shutdown", "Your payment was declined",
+                "카드 결제에 실패했습니다", "[카페24] 자동결제 실패 안내", "출금 실패 안내", "카드 승인거절 알림", "Your Supabase invoice is overdue", "$20.00 payment to Supabase was unsuccessful",
+                "Google Ads: 결제가 거부되었습니다", "Your payment could not be processed", "결제를 처리하지 못했습니다", "결제 승인이 되지 않았습니다", "비즈머니 자동충전 실패 안내", "정산 지급 실패 안내",
+                "Action required: update your payment method", "Your subscription could not be renewed", "[카페24] 호스팅 요금 미납 안내", "비즈머니 잔액 부족으로 광고가 중단되었습니다", "お支払い方法のエラー"]),
+    ("긴급", ["[긴급작업공지] LGU+ 휴대폰결제 서비스 작업 시작", "[장애공지] LGU+ 휴대폰결제 간헐적 서비스 장애", "★【至急】差替え修正をお願いします★", "URGENT: Request to Reduce Seats",
+             "[조치 필요] Claude API 액세스가 비활성화되었습니다", "Your ad account has been disabled", "서버 다운 알림", "광고 계정이 정지되었습니다", "광고 계정이 제한되었습니다", "Your ad account has been restricted", "Account suspended",
+             "서버가 다운되었습니다", "사이트가 먹통입니다", "서비스가 중단되었습니다", "Monitor is DOWN: shop.example.com", "[스마트스토어] 판매 정지 안내", "도메인이 만료되었습니다",
+             "Your Supabase Project mission-bingo has been paused.", "[긴급] 제안서 제출 요청"]),
+]
+CAN_WAIT = [
+    "정산금액 입금 완료 안내입니다.", "견적 문의", "11월 세금계산서 발행 안내", "협업 제안 드립니다", "[트렌드쇼퍼 긴급구좌] 협업 제안 드립니다.", "(광고) 긴급 안내", "장애인의 날 기념 안내",
+    "결제 완료 안내", "결제 실패율 리포트", "로그인 화면 시안 전달드립니다", "Payment received", "[NHN Domain] 도메인명 기간연장 안내", "障害者雇用のご案内", "", None,
+    "Non-urgent update", "긴급하지 않은 일반 안내", "결제 오류율 리포트", "발달장애 교육 안내", "장애물 없는 사무실 만들기", "휴가 신청 승인 거절", "[카카오모먼트] 광고 소재 승인 거절 안내",
+    "해킹 방지 솔루션 제안드립니다", "서비스 다운로드 안내", "다른 환경에서 사용 가능한 제품 제안", "개인정보 유출 방지 교육 이수 안내", "광고 정지 해제 안내", "SSL 인증서 만료 예정 안내", "안전한 서비스 이용을 위해 비밀번호를 변경해주세요.", "상품 문의가 등록되었습니다",
+    "Your payment was successful", "New device setup guide", "출금 완료 안내", "광고 소재 제한 사항 문의", "Your ad is now live",
+]
+
+
+@pytest.mark.parametrize("kind,subject", [(k, s) for k, ss_ in URGENT for s in ss_])
+def test_urgent_mail_rings_even_at_night(world, kind, subject):
+    assert bm.urgent_kind("a@x.com", subject) == kind
+    world.at = kst(26, 3, 5)
+    world.main.process_single_event(_event(subject, at=kst(26, 3)))
+    assert len(world.slack.cards) == 2 and world.db.docs("bundle_queue") == {}
+
+
+@pytest.mark.parametrize("subject", CAN_WAIT)
+def test_other_mail_is_not_urgent(subject):
+    assert bm.urgent_kind("a@x.com", subject) is None
+
+
+def test_app_name_does_not_make_app_news_urgent(world):
+    assert bm.urgent_kind(APPLE, STATUS.format("긴급출동", "In Review")) is None
+    world.at = kst(26, 3, 5)
+    world.main.process_single_event(_event(STATUS.format("긴급출동", "In Review"), sender=APPLE, at=kst(26, 3)))
+    assert world.slack.cards == [] and len(world.db.docs("bundle_queue")) == 2
+
+
+@pytest.mark.parametrize("received,handled,waits", [
+    (kst(26, 0), kst(26, 0, 5), True), (kst(26, 3), kst(26, 3, 5), True), (kst(26, 9, 29), kst(26, 9, 30), True),
+    (kst(25, 23, 58), kst(26, 0, 1), True),    # 자정 직전에 와서 자정 넘어 처리
+    (kst(25, 14), kst(26, 3), True),           # 멈췄다가 새벽에 다시 켜져 밀린 메일
+    (kst(26, 3), kst(26, 11), True),           # 새벽에 멈췄다가 낮에 켜짐
+    (kst(26, 9, 30), kst(26, 9, 35), False), (kst(25, 23, 50), kst(25, 23, 55), False), (kst(26, 14), kst(26, 14, 5), False),
+])
+def test_only_night_mail_waits(world, received, handled, waits):
+    world.at = handled
+    world.main.process_single_event(_event(at=received))
+    assert (len(world.slack.cards), len(world.db.docs("bundle_queue"))) == ((0, 2) if waits else (2, 0))
+    assert [bool(d.get("bundled")) for d in world.db.docs("email_events").values()] == [waits]
+
+
+def test_night_mail_comes_in_one_morning_message(world):
+    world.users = ["U1"]
+    for i, (subject, sender) in enumerate([(PROBLEMS[0], APPLE), (PROGRESS[0][0], APPLE), ("견적 문의", "kim@x.com")]):
+        world.at = kst(26, 3, 5 * i)
+        world.main.process_single_event(_event(subject, mid=f"<n{i}@x>", sender=sender, at=world.at))
+    assert world.slack.cards == []
+    world.at = kst(26, 9, 25)
+    assert world.bundles.send_due() == 0
+    for minute in (30, 35, 40):  # 안 읽은 메일은 배치마다 다시 보인다
+        world.at = kst(26, 9, minute)
+        world.main.process_single_event(_event("견적 문의", mid="<n2@x>", at=kst(26, 3, 10)))
+        world.bundles.send_due()
+    assert world.slack.cards == [] and len(world.slack.messages) == 1 and world.db.docs("bundle_queue") == {}
+    _, title, blocks = world.slack.messages[0]
+    texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
+    assert title == "밤사이 온 메일 1통 · 앱 심사 소식 2통"
+    assert texts[0].startswith("• 오늘 03:10  *견적 문의*  <https://") and texts[0].endswith("|메일 보기>\n> kim@x.com — 요약 첫째 줄입니다")
+    assert texts[1].startswith(f"*📱 {APP}*") and "❗" in texts[1].split("\n")[1] and "요약 첫째 줄" in texts[1] and "심사 완료" in texts[1]
+    assert "오전 9시 30분" in blocks[-1]["elements"][0]["text"]
+
+
+def test_bundle_left_over_from_yesterday_does_not_ring_at_night(world):
+    """어제 아침에 못 보낸 묶음은 새벽에 서버가 다시 켜져도 9시 30분에 간다."""
+    _fill(world, 1, at=kst(25, 8))
+    assert world.bundles.send_due(kst(26, 3)) == 0 and world.slack.messages == []
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1
+
+
+def test_card_that_failed_before_midnight_goes_only_in_the_bundle(world):
+    world.users, world.slack.fail = ["U1"], {"U1"}
+    world.at = kst(25, 23, 50)
+    world.main.process_single_event(_event(at=kst(25, 23, 48)))
+    world.slack.fail = set()
+    world.at = kst(26, 0, 5)
+    world.main.process_single_event(_event(at=kst(25, 23, 48)))
+    assert len(world.db.docs("bundle_queue")) == 1
+    world.at = kst(26, 9, 30)
+    world.main.process_single_event(_event(at=kst(25, 23, 48)))
+    assert world.slack.cards == [] and world.bundles.send_due() == 1 and len(world.slack.messages) == 1
+
+
+def test_person_who_was_told_yesterday_is_not_told_again_in_the_morning(world):
+    world.slack.fail = {"U2"}
+    world.at = kst(25, 23, 55)
+    world.main.process_single_event(_event(at=kst(25, 23, 50)))
+    world.slack.fail = set()
+    world.at = kst(26, 0, 5)
+    world.main.process_single_event(_event(at=kst(25, 23, 50)))
+    world.bundles.send_due(kst(26, 9, 30))
+    assert [c[0] for c in world.slack.cards] == ["U1"] and [m[0] for m in world.slack.messages] == ["U2"]
+
+
+def test_bundle_and_manual_send_at_the_same_moment_do_not_double(world, monkeypatch):
+    """묶음이 '아직 안 보냄'을 확인한 뒤 보내기까지의 틈에 관리자가 [알림 전송]을 눌러도 한 번만 간다."""
+    world.users, world.at = ["U1"], kst(26, 3)
+    world.main.process_single_event(_event(at=kst(26, 3)))
+    send, manual = world.slack.send_message, []
+
+    def slow_send(target, text, blocks):
+        manual.append(world.main.deliver_once([user("U1")], _event(), AnalysisResult(score=1, category=ImportanceCategory.NOTIFY, reason="", source=AnalysisSource.RULE)))
+        return send(target, text, blocks)
+    monkeypatch.setattr(world.slack, "send_message", slow_send)
+    assert world.bundles.send_due(kst(26, 9, 30)) == 1
+    assert manual == [([], 1)] and world.slack.cards == [] and len(world.slack.messages) == 1
+
+
+def test_mail_being_sent_by_hand_stays_queued_until_it_is_really_sent(world):
+    world.users, world.at = ["U1"], kst(26, 3)
+    world.main.process_single_event(_event(at=kst(26, 3)))
+    assert world.store.claim("<m1@x>", "U1")
+    assert world.bundles.send_due(kst(26, 9, 30)) == 0 and len(world.db.docs("bundle_queue")) == 1
+    world.store.release("<m1@x>", "U1")  # 손으로 보내기가 실패했다
+    assert world.bundles.send_due(kst(26, 9, 35)) == 1
+
+
+def test_only_one_batch_sends_a_persons_bundle_at_a_time(world):
+    """겹친 배치가 메일을 나눠 잡으면 아침 메시지가 두 통으로 쪼개진다."""
+    _fill(world, 2)
+    assert world.store.claim("bundle", "U1")
+    assert world.bundles.send_due(kst(26, 9, 30)) == 0 and len(world.db.docs("bundle_queue")) == 2
+    world.store.release("bundle", "U1")
+    assert world.bundles.send_due(kst(26, 9, 30)) == 2 and len(world.slack.messages) == 1
+
+
+def test_failed_bundle_gives_every_mail_back(world):
+    world.users, world.at, world.slack.fail = ["U1"], kst(26, 3), {"U1"}
+    for i in range(3):
+        world.main.process_single_event(_event(mid=f"<{i}@x>", at=kst(26, 3)))
+    assert world.bundles.send_due(kst(26, 9, 30)) == 0
+    assert not any(world.store.is_processed(f"<{i}@x>", "U1") for i in range(3))
+    world.slack.fail = set()
+    assert world.bundles.send_due(kst(26, 9, 35)) == 3 and len(world.slack.messages) == 1
+
+
+def test_admin_keep_notifying_also_waits_at_night(world):
+    world.users, world.prefs = ["U1"], [{"user_id": "U1", "sender": "kim@x.com", "subject_pattern": ls.extract_email_type_pattern("견적 문의"), "preference": "notify"}]
+    world.at = kst(26, 3)
+    world.main.process_single_event(_event(at=kst(26, 2, 58)))
+    assert world.classified == [("요약", "견적 문의")], "지정이 먹어 AI 판단은 건너뛴다"
+    assert world.slack.cards == [] and len(world.db.docs("bundle_queue")) == 1
+    assert not any(d.get("sent_at_once") for d in world.db.docs("email_events").values())
+
+
+def test_night_mail_waiting_in_the_queue_goes_out_even_over_the_limit(batch, monkeypatch):
+    """새벽 2시에 한도를 넘기면 그 전에 쌓인 알림이 한도가 풀릴 때까지(월 한도면 다음 달까지) 갇히면 안 된다."""
+    batch.users, batch.at = ["U1"], kst(26, 1)
+    batch.events = [_event(at=kst(26, 1))]
+    batch.run()
+    batch.at = kst(26, 9, 30)
+    state = {"enabled": False}
+    monkeypatch.setattr(ss.SettingsStore, "get_system_status", lambda self: dict(state))
+    monkeypatch.setattr(ss.SettingsStore, "is_system_enabled", lambda self, status=None: (False, "일일 비용 한도 초과"))
+    assert batch.run().json["status"] == "skipped" and batch.slack.messages == [], "관리자가 꺼 두었으면 보내지 않는다"
+    state["enabled"] = True
+    assert batch.run().json["status"] == "skipped" and len(batch.slack.messages) == 1
+
+
+def test_recovery_notice_at_night_says_the_rest_comes_in_the_morning(ops):
+    m, slack, settings = ops
+    for at, words in ((kst(26, 0, 5), "나머지는 아침에 모아서 알립니다"), (kst(26, 14), "지금부터 알립니다")):
+        m.at = at
+        m.on_success(settings, {"last_batch_at": (at - timedelta(hours=2)).astimezone(UTC).isoformat()})
+        assert words in slack.ops[-1][1]
+
+
+def test_ignored_mail_and_dry_run_are_not_queued_at_night(world, monkeypatch):
+    world.at = kst(26, 3)
+    monkeypatch.setattr(world.main, "DRY_RUN", True)
+    world.main.process_single_event(_event(mid="<d@x>", at=kst(26, 3)))
+    monkeypatch.setattr(world.main, "DRY_RUN", False)
+    monkeypatch.setattr(world.main.classifier.llm_service, "analyze_email", lambda e, muted=None, noreply_kind=None: AnalysisResult(
+        score=0.1, category=ImportanceCategory.SILENT, reason="AI", source=AnalysisSource.LLM))
+    world.main.process_single_event(_event(mid="<s@x>", at=kst(26, 3)))
+    assert world.db.docs("bundle_queue") == {} and len(world.db.docs("email_events")) == 2
+    assert not any(d.get("bundled") for d in world.db.docs("email_events").values())
+
+
+def test_bundle_line_shapes():
+    row = lambda i, m, s="정산 안내", owner="a@x.com", summary="정산금 1만원": {
+        "message_id": f"<{i}@a>", "sender": "naver@x.com", "subject": s, "received_at": kst(26, 9, m), "owner": owner, "summary": summary}
+    text = lambda items: "\n".join(b["text"]["text"] for b in build_bundle_message(items, "제목", kst(26, 9, 30))[1] if b["type"] == "section")
+    several = text([row(1, 0, summary="1호점 1만원"), row(2, 1, summary="2호점 2만원"), row(3, 2, owner="b@x.com", summary="3호점 3만원")])
+    assert several.count("|메일 보기>") == 3 and all(f"{i}호점 {i}만원" in several for i in (1, 2, 3)), "제목이 같아도 내용이 다를 수 있다"
+    assert text([row(1, 0, summary=None)]).endswith("> naver@x.com"), "배포 전에 쌓인 것에는 요약이 없다"
+    evil = text([row(1, 0, "<!channel> <https://evil|클릭>\n둘째 줄", summary="<!here> & 요약")])
+    assert "<!" not in evil and "<https://evil" not in evil and "클릭&gt; 둘째 줄" in evil
+    assert "(제목 없음)" in text([row(1, 0, None)])
+    assert "*∗특가∗ 안내*" in text([row(1, 0, "*특가* 안내")]), "제목 속 별표에서 굵은 글씨가 끊기지 않는다"
+    huge = text([row("/" * 1500, 0), row(2, 1)])
+    assert "(메일함에서 확인)" in huge and huge.count("|메일 보기>") == 1 and len(huge) < 1000
+
+
+@pytest.mark.parametrize("summary,line", [
+    ("• *첫째* 줄\n• 둘째 줄", "첫째 줄"), ("\n\n- 첫째 줄", "첫째 줄"), ("첫째 줄", "첫째 줄"), ("", ""), (None, ""), ("•\n", ""), ("가" * 300, "가" * 149 + "…"),
+])
+def test_first_line_of_summary(summary, line):
+    from app.services.bundle_service import _first_line
+    assert _first_line(summary) == line
+
+
+def test_long_night_is_split_by_length_and_loses_nothing(world):
+    world.users, world.at = ["U1"], kst(26, 3)
+    for i in range(60):
+        world.main.process_single_event(_event(f"{i}번째 " + "긴제목&" * 40, mid=f"<{i}-{'x' * 80}@mail>", sender="someone.long.name@company.example.com", at=kst(26, 1) + timedelta(minutes=i)))
+    assert world.bundles.send_due(kst(26, 9, 30)) == 60
+    assert str(world.slack.messages).count("|메일 보기>") == 60 and len(world.slack.messages) >= 3
+    for _, _, blocks in world.slack.messages:
+        texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
+        assert len(blocks) <= 50 and max(map(len, texts)) <= 3000 and sum(map(len, texts)) < 12000
 
 
 # ── 3. 운영자에게 알리기 ───────────────────────────────────
@@ -986,11 +1220,10 @@ def test_mailbox_whose_every_mail_fails_to_open_counts_as_unreadable(monkeypatch
 
 def test_batch_sends_due_bundle(batch):
     batch.users = ["U1"]
-    batch.events = [_event(PROGRESS[0][0], sender=APPLE, at=datetime.now(UTC))]
+    batch.events = [_event(PROGRESS[0][0], sender=APPLE)]
     batch.run()
     assert batch.slack.messages == []
-    for d in batch.db.docs("bundle_queue").values():
-        d["received_at"] -= timedelta(days=1)
+    batch.at = kst(26, 9, 30)
     batch.run()
     assert len(batch.slack.messages) == 1 and batch.slack.cards == []
 

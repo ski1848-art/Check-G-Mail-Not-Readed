@@ -6,7 +6,7 @@ import { Ban, BellOff, CheckCircle2, Layers } from "lucide-react";
 export interface EventStatusFields {
   final_category: string;
   muted_only?: boolean; // 받는 직원 모두에게 꺼져 있는 종류
-  bundled?: boolean; // 하루 한 번 모아 보내는 메일 (앱 심사 진행 소식)
+  bundled?: boolean; // 아침에 모아 보내는 메일 (새벽 알림, 앱 심사 진행 소식)
   sent_at_once?: boolean; // 모아 보내는 메일이지만 바로 보낸 것 (관리자의 [알림 전송], 모두 '앞으로도 받기')
   manually_blocked?: boolean; // 관리자가 [앞으로 차단]을 누른 메일
 }
@@ -14,7 +14,7 @@ export interface EventStatusFields {
 export function eventStatus(event: EventStatusFields) {
   if (event.final_category === "notify") {
     return event.bundled && !event.sent_at_once
-      ? { label: "모아서", icon: Layers, color: "bg-blue-50 text-blue-700 ring-blue-600/20", help: "하루 한 번 모아서 알리는 메일입니다." }
+      ? { label: "모아서", icon: Layers, color: "bg-blue-50 text-blue-700 ring-blue-600/20", help: "아침에 한 통으로 모아서 알리는 메일입니다." }
       : { label: "알림", icon: CheckCircle2, color: "bg-green-50 text-green-700 ring-green-600/20", help: "담당 직원에게 알린 메일입니다." };
   }
   if (event.muted_only && !event.manually_blocked) {
