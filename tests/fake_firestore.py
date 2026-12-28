@@ -3,7 +3,7 @@ import copy
 import itertools
 import threading
 
-from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound, ServiceUnavailable
+from google.api_core.exceptions import AlreadyExists, DeadlineExceeded, FailedPrecondition, NotFound, ServiceUnavailable
 from google.cloud.firestore import ArrayUnion, Increment
 
 
@@ -79,7 +79,7 @@ class _Query:
         ops = {"<": lambda a: a < value, "==": lambda a: a == value}
         return _Query(self.db, self.col, (*self.tests, (field, ops[op])))
 
-    def stream(self):
+    def stream(self, **_):
         with self.db.lock:
             self.db.maybe_fail("query", self.col)
             return [_Snap(_Ref(self.db, c, k), row) for (c, k), row in list(self.db.rows.items())
@@ -95,16 +95,23 @@ class _Batch:
     def set(self, ref, data, merge=False):
         self.ops.append((ref, data, merge))
 
+    def create(self, ref, data):
+        self.ops.append((ref, data, None))
+
     def commit(self, **_):
         with self.db.lock:
-            for ref, data, _merge in self.ops:
-                self.db.maybe_fail("set", ref.col)
+            for ref, data, merge in self.ops:
+                self.db.maybe_fail("create" if merge is None else "set", ref.col)
+                if merge is None and (ref.col, ref.id) in self.db.rows:
+                    raise AlreadyExists(ref.id)
             for ref, data, merge in self.ops:
                 row = self.db.rows.get((ref.col, ref.id))
                 old = row[0] if row else {}
                 new = {k: (old.get(k) or 0) + v.value if isinstance(v, Increment) else v for k, v in data.items()}
                 self.db.rows[(ref.col, ref.id)] = ({**old, **new} if merge else new, next(self.db.clock))
                 self.db.writes.append(("set", ref.col))
+            for ref, *_rest in self.ops:
+                self.db.answer_late(ref.col)
 
 
 class FakeFirestore:
@@ -114,6 +121,11 @@ class FakeFirestore:
 
     def batch(self):
         return _Batch(self)
+
+    def answer_late(self, col):
+        """저장은 됐는데 응답이 제한 시간 안에 오지 않은 경우."""
+        if ("late", col) in self.failing:
+            raise DeadlineExceeded("late")
 
     def maybe_fail(self, op, col):
         if (op, col) in self.failing or ("*", col) in self.failing or ("*", "*") in self.failing:

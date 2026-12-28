@@ -767,6 +767,15 @@ def test_night_mail_waiting_in_the_queue_goes_out_even_over_the_limit(batch, mon
     assert batch.run().json["status"] == "skipped" and len(batch.slack.messages) == 1
 
 
+def test_morning_bundle_goes_out_even_if_usage_is_unreadable(batch, monkeypatch):
+    batch.users, batch.at = ["U1"], kst(26, 1)
+    batch.events = [_event(at=kst(26, 1))]
+    batch.run()
+    batch.at = kst(26, 9, 30)
+    monkeypatch.setattr(ss.SettingsStore, "is_system_enabled", lambda self, status=None: (False, ss.USAGE_UNKNOWN))
+    assert batch.run().status_code == 500 and len(batch.slack.messages) == 1
+
+
 def test_night_mail_waiting_in_the_queue_goes_out_even_when_no_mailbox_can_be_read(batch, monkeypatch):
     """9시 30분에 구글 연결이 끊겨 있어도, 새벽에 이미 읽어 둔 알림은 보낸다. 꺼 두었거나 상태를 모르면 보내지 않는다."""
     batch.users, batch.at = ["U1"], kst(26, 3)
@@ -919,6 +928,19 @@ def test_storage_outage_is_told_after_three_failures_and_does_not_repeat(ops, db
     for _ in range(6):
         m.on_failure(st, {}, ops_mod.BatchStoppedError("처리 기록을 저장하지 못하고 있습니다"))
     assert len(slack.ops) == 1 and "저장하지 못하고" in slack.ops[0][1]
+
+
+def test_one_failure_while_over_the_limit_is_not_told_as_an_outage(ops):
+    """한도 초과로 건너뛰는 동안에는 마지막 정상 시각이 오래된 것이 당연하다. 한 번 못 읽었다고 '저장소 문제'라고 알리면 틀린 안내다."""
+    m, slack, st = ops
+    status = {"enabled": True, "last_batch_at": kst(26, 13, 55).astimezone(UTC).isoformat()}
+    m.on_skip(st, status, "일일 호출 한도 초과 (100/100)")
+    m.at = kst(26, 18)
+    m.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
+    assert len(slack.ops) == 1 and "한도 초과" in slack.ops[0][1]
+    for _ in range(2):
+        m.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
+    assert len(slack.ops) == 2, "이어지면 알린다"
 
 
 def test_failed_notice_is_tried_again(ops):

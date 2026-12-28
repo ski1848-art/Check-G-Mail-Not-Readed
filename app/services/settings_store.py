@@ -33,12 +33,13 @@ settings_store.py - 시스템 설정 및 제어 관리
   - 급증/월한도 알림은 spike_alert_sent / cost_alert_sent 플래그로 하루
     중복 전송을 방지
   - 저장소가 고장 나도 한도는 살아 있다: 적지 못한 사용량은 이 서버가 기억해 한도에 함께 세고
-    다음에 이어서 적으며, 사용량을 읽지 못하면 '0원'이 아니라 '모름'으로 보고 AI를 부르지 않는다
+    다음 확인 때 다시 적는다(번호를 붙여, 다시 보내도 한 번만 더해진다). 사용량을 읽거나 적지 못하는 동안에는 AI를 부르지 않는다 — 그동안은 '보냄' 표시도
+    남길 수 없어 알림이 어차피 나가지 못하고, 서버가 다시 켜지면 기억이 사라져 같은 비용이 또 든다
 """
 import time
 import threading
-from collections import Counter
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, Tuple
 from google.api_core import exceptions as gexc, retry as gretry
 from google.cloud import firestore
@@ -52,6 +53,7 @@ SYSTEM_CONTROL_COLLECTION = "system_control"
 SYSTEM_CONTROL_DOC = "status"
 DAILY_USAGE_COLLECTION = "daily_usage"
 MONTHLY_USAGE_COLLECTION = "monthly_usage"
+USAGE_WRITES_COLLECTION = "usage_writes"  # 사용량을 적을 때마다 남기는 번호
 SETTINGS_COLLECTION = "system_settings"
 SETTINGS_DOC = "general"
 
@@ -59,9 +61,13 @@ SETTINGS_DOC = "general"
 QUICK = {"timeout": 5, "retry": gretry.Retry(
     predicate=gretry.if_exception_type(gexc.ServiceUnavailable, gexc.InternalServerError, gexc.DeadlineExceeded, gexc.ResourceExhausted),
     initial=0.3, maximum=2, timeout=10)}
+# 메일 여러 통의 사용량이 같은 문서에 한꺼번에 더해지면 저장소가 줄을 세우므로 조금 더 기다린다
+USAGE_COMMIT = {"timeout": 15, "retry": gretry.Retry(
+    predicate=gretry.if_exception_type(gexc.Aborted, gexc.ServiceUnavailable, gexc.InternalServerError, gexc.DeadlineExceeded, gexc.ResourceExhausted),
+    initial=0.3, maximum=2, timeout=30)}
 
-# 사용량을 읽지 못해 한도를 확인할 수 없을 때의 이유 (한도 초과가 아니므로 호출자가 따로 다룬다)
-USAGE_UNKNOWN = "AI 사용량 기록을 읽지 못하고 있습니다 (저장소 문제)"
+# 저장소 고장으로 한도를 확인할 수 없을 때의 이유 (한도 초과가 아니므로 호출자가 따로 다룬다)
+USAGE_UNKNOWN = "AI 사용량을 읽거나 저장하지 못하고 있습니다 (저장소 문제)"
 
 # 비용 알림 기본값
 DEFAULT_COST_ALERT_RECIPIENT = "U04E9PMTLTZ"  # 변홍주
@@ -83,33 +89,33 @@ class SettingsStore:
 
     def _init_store(self):
         self._usage_lock = threading.Lock()
-        self._unsaved = Counter()  # {(날짜, 항목): 양} 저장소에 적지 못한 사용량
-        self._saving = Counter()   # 지금 적고 있는 사용량
-        self._alerted = set()      # {(날짜, 항목)} 보냈다고 적지 못했을 수도 있는 비용 알림
+        self._catching_up = threading.Lock()
+        self._unsaved = {}     # {번호: (날짜, {항목: 양})} 적었다고 확인하지 못한 사용량
+        self._late = set()     # 그중 적는 데 실패해 다시 적어야 하는 번호
+        self._alerted = set()  # {(날짜, 항목)} 보냈다고 적지 못했을 수도 있는 비용 알림
+        self.db = None
         self._connect()
         self.settings: Dict[str, Any] = {}
         self.last_updated = 0
         self.cache_ttl = 300  # 설정값은 조금 더 길게 캐시 (5분)
 
     def _connect(self):
-        self.db = None
-        if Config.FIRESTORE_PROJECT_ID:
-            try:
-                import google.auth
-                import os
-                
-                # Cloud Run 환경에서 Secret Manager를 통한 JSON 주입 대응
-                creds_backup = os.environ.get('GOOGLE_APPLICATION_CREDENTIALS')
-                if creds_backup and creds_backup.startswith('{'):
-                    del os.environ['GOOGLE_APPLICATION_CREDENTIALS']
-                
-                credentials, project = google.auth.default()
-                self.db = firestore.Client(project=Config.FIRESTORE_PROJECT_ID, credentials=credentials)
-                
-                if creds_backup:
-                    os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds_backup
-            except Exception as e:
-                logger.error(f"Failed to initialize Firestore client in SettingsStore: {e}")
+        if not Config.FIRESTORE_PROJECT_ID:
+            return
+        import os
+        # Cloud Run 환경에서 Secret Manager를 통한 JSON 주입 대응 (실패해도 되돌려야 Gmail이 열쇠를 찾는다)
+        creds_backup = os.environ.get('GOOGLE_APPLICATION_CREDENTIALS')
+        try:
+            import google.auth
+            if creds_backup and creds_backup.startswith('{'):
+                del os.environ['GOOGLE_APPLICATION_CREDENTIALS']
+            credentials, project = google.auth.default()
+            self.db = firestore.Client(project=Config.FIRESTORE_PROJECT_ID, credentials=credentials)
+        except Exception as e:
+            logger.error(f"Failed to initialize Firestore client in SettingsStore: {e}")
+        finally:
+            if creds_backup:
+                os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds_backup
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         self._refresh_if_needed()
@@ -257,14 +263,13 @@ class SettingsStore:
     
     def _get_today_key(self) -> str:
         """오늘 날짜 키 (KST 기준)"""
-        from datetime import timedelta
         kst = timezone(timedelta(hours=9))
         return datetime.now(kst).strftime("%Y-%m-%d")
     
     def _not_saved_yet(self, period: str, field: str) -> float:
-        """저장소에 아직 적히지 않은 이 서버의 사용량. period: 'YYYY-MM-DD' 또는 'YYYY-MM'"""
+        """적었다고 확인하지 못한 이 서버의 사용량. period: 'YYYY-MM-DD' 또는 'YYYY-MM'"""
         with self._usage_lock:
-            return sum(n for box in (self._unsaved, self._saving) for (day, f), n in box.items() if f == field and day.startswith(period))
+            return sum(amount[field] for day, amount in self._unsaved.values() if day.startswith(period))
 
     def get_daily_usage(self) -> Dict[str, Any]:
         """
@@ -275,6 +280,8 @@ class SettingsStore:
             return {"calls": 0, "cost_usd": 0.0}
         
         today = self._get_today_key()
+        fields = ("calls", "cost_usd", "input_tokens", "output_tokens")
+        waiting = {f: self._not_saved_yet(today, f) for f in fields}  # 저장소보다 먼저 본다 — 그 사이에 적히면 빠지지 않고 겹쳐 세도록
         try:
             data = self.db.collection(DAILY_USAGE_COLLECTION).document(today).get(**QUICK).to_dict() or {}
         except Exception as e:
@@ -282,47 +289,64 @@ class SettingsStore:
             return {"unknown": True, "date": today, "calls": 0, "cost_usd": 0.0}
         return {
             "date": today,
-            **{f: (data.get(f) or 0) + self._not_saved_yet(today, f) for f in ("calls", "cost_usd", "input_tokens", "output_tokens")},
+            **{f: (data.get(f) or 0) + waiting[f] for f in fields},
             **{f: bool(data.get(f)) or (today, f) in self._alerted for f in ("cost_alert_sent", "spike_alert_sent")},
         }
     
     def increment_daily_usage(self, calls: int = 1, cost_usd: float = 0.0, 
                               input_tokens: int = 0, output_tokens: int = 0) -> bool:
-        """일일·월 사용량 증가. 적지 못하면 이 서버가 기억해 한도에 함께 세고, 다음 호출 때 이어서 적는다."""
+        """일일·월 사용량 증가. 적지 못하면 이 서버가 기억해 한도에 함께 세고, 다음 한도 확인 때 다시 적는다."""
         if not self.db:
             return False
-        
-        today = self._get_today_key()
-        amount = Counter({(today, "calls"): calls, (today, "cost_usd"): cost_usd,
-                          (today, "input_tokens"): input_tokens, (today, "output_tokens"): output_tokens})
+        key = uuid.uuid4().hex
         with self._usage_lock:
-            amount.update(self._unsaved)
-            self._unsaved.clear()
-            self._saving.update(amount)
-        saved = False
+            self._unsaved[key] = (self._get_today_key(), {
+                "calls": calls, "cost_usd": cost_usd, "input_tokens": input_tokens, "output_tokens": output_tokens})
+        return self._save_usage(key)
+
+    def _save_usage(self, key: str) -> bool:
+        """
+        기억해 둔 사용량 하나를 적는다. 저장은 됐는데 응답만 늦으면 실패로 보여 다시 보내게 되므로,
+        번호 문서를 함께 만들어 같은 사용량이 두 번 더해지지 않게 한다.
+        """
+        with self._usage_lock:
+            if key not in self._unsaved:
+                return True
+            day, amount = self._unsaved[key]
         try:
-            # daily + monthly를 원자적 배치로 1커밋 (부분 실패로 인한 집계 불일치 방지)
-            now_iso = datetime.now(timezone.utc).isoformat()
+            # 번호 + daily + monthly를 원자적 배치로 1커밋 (부분 실패로 인한 집계 불일치 방지)
+            now = datetime.now(timezone.utc)
             batch = self.db.batch()
-            for collection, length in ((DAILY_USAGE_COLLECTION, 10), (MONTHLY_USAGE_COLLECTION, 7)):  # YYYY-MM-DD / YYYY-MM
-                totals = Counter()
-                for (day, field), n in amount.items():
-                    totals[(day[:length], field)] += n
-                for period in {key for key, _ in totals}:
-                    batch.set(self.db.collection(collection).document(period), {
-                        **{field: firestore.Increment(n) for (key, field), n in totals.items() if key == period},
-                        "updated_at": now_iso,
-                    }, merge=True)
-            batch.commit(**QUICK)
-            saved = True
+            batch.create(self.db.collection(USAGE_WRITES_COLLECTION).document(key), {"day": day, "expire_at": now + timedelta(days=7)})
+            for collection, period in ((DAILY_USAGE_COLLECTION, day), (MONTHLY_USAGE_COLLECTION, day[:7])):
+                batch.set(self.db.collection(collection).document(period), {
+                    **{field: firestore.Increment(n) for field, n in amount.items()}, "updated_at": now.isoformat(),
+                }, merge=True)
+            batch.commit(**USAGE_COMMIT)
+        except gexc.AlreadyExists:
+            logger.info("Usage was already saved by an earlier attempt")
         except Exception as e:
             logger.error(f"Error incrementing daily usage (kept in memory): {e}")
+            with self._usage_lock:
+                self._late.add(key)
+            return False
         with self._usage_lock:
-            self._saving.subtract(amount)
-            self._saving = +self._saving  # 0이 된 항목 정리
-            if not saved:
-                self._unsaved.update(amount)
-        return saved
+            self._unsaved.pop(key, None)
+            self._late.discard(key)
+        return True
+
+    def _save_late_usage(self) -> bool:
+        """적는 데 실패했던 사용량을 다시 적는다. 남은 것이 없으면 True."""
+        if not self._late:
+            return True
+        if not self._catching_up.acquire(timeout=2):  # 다른 메일이 적어 보는 중 — 저장소가 멈췄을 때 모두가 줄 서서 기다리지 않게
+            return False
+        try:
+            with self._usage_lock:
+                late = list(self._late)
+            return all(self._save_usage(key) for key in late)
+        finally:
+            self._catching_up.release()
     
     def check_daily_limit_exceeded(self, status: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         """
@@ -362,8 +386,9 @@ class SettingsStore:
             return {"month": self._get_month_key(), "calls": 0, "cost_usd": 0.0}
         try:
             month = self._get_month_key()
+            waiting = {f: self._not_saved_yet(month, f) for f in ("calls", "cost_usd")}
             data = self.db.collection(MONTHLY_USAGE_COLLECTION).document(month).get(**QUICK).to_dict() or {}
-            return {"month": month, **{f: (data.get(f) or 0) + self._not_saved_yet(month, f) for f in ("calls", "cost_usd")}}
+            return {"month": month, **{f: (data.get(f) or 0) + n for f, n in waiting.items()}}
         except Exception as e:
             logger.error(f"Error getting monthly usage: {e}")
             return {"unknown": True, "month": self._get_month_key(), "calls": 0, "cost_usd": 0.0}
@@ -395,14 +420,13 @@ class SettingsStore:
         cached = getattr(self, "_recent_usage_cache", None)
         if cached and cached[0] == cache_key:
             return cached[1]
-        from datetime import timedelta
         kst = timezone(timedelta(hours=9))
         base = datetime.now(kst)
         out, complete = [], True
         for i in range(1, days + 1):
             d = (base - timedelta(days=i)).strftime("%Y-%m-%d")
             try:
-                doc = self.db.collection(DAILY_USAGE_COLLECTION).document(d).get()
+                doc = self.db.collection(DAILY_USAGE_COLLECTION).document(d).get(**QUICK)
                 if doc.exists:
                     data = doc.to_dict()
                     out.append({
@@ -413,6 +437,7 @@ class SettingsStore:
             except Exception as e:
                 logger.error(f"Error reading daily usage {d}: {e}")
                 complete = False
+                break  # 저장소가 멈췄으면 날짜마다 기다리지 않는다
         if complete:  # 덜 읽은 것을 하루 내내 쓰면 급증 감지가 그날 꺼진다
             self._recent_usage_cache = (cache_key, out)
         return out
@@ -468,18 +493,25 @@ class SettingsStore:
         Returns: (enabled: bool, reason: str)
         """
         status = status or self.get_system_status()
+        if status.get("unknown"):  # 기본값으로 넘기면 관리자가 정한 한도와 일시 중지가 무시된다
+            return False, USAGE_UNKNOWN
+        saved = self._save_late_usage()
 
         # 1. 수동 중지 상태 체크
         if not status.get("enabled", True):
             reason = status.get("pause_reason", "수동 일시 중지됨")
             return False, reason
 
-        # 2. 일일 한도 체크 (status 재사용 — 중복 read 방지)
+        # 2. 앞서 쓴 비용을 아직도 적지 못하면 새 비용을 쓰지 않는다
+        if not saved:
+            return False, USAGE_UNKNOWN
+
+        # 3. 일일 한도 체크 (status 재사용 — 중복 read 방지)
         exceeded, reason = self.check_daily_limit_exceeded(status)
         if exceeded:
             return False, reason
 
-        # 3. 월 한도 체크 (status 재사용)
+        # 4. 월 한도 체크 (status 재사용)
         m_exceeded, m_reason = self.check_monthly_limit_exceeded(status)
         if m_exceeded:
             return False, m_reason

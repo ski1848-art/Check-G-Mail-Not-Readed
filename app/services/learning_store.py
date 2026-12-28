@@ -352,7 +352,7 @@ def get_user_preferences(user_id: str) -> List[Dict[str, Any]]:
             raise RuntimeError("저장소에 연결하지 못해 직원별 지정을 읽을 수 없음 (저장소 없이 돌리려면 LEARNING_ENABLED=false)")
         return []
     
-    docs = db.collection(COLLECTION_USER_FEEDBACK).where("user_id", "==", user_id).stream()
+    docs = db.collection(COLLECTION_USER_FEEDBACK).where("user_id", "==", user_id).stream(**QUICK)
     return [doc.to_dict() for doc in docs]
 
 
@@ -597,6 +597,16 @@ def _storable(value: Any) -> Any:
     return [_storable(v) for v in value] if isinstance(value, list) else value
 
 
+def _same_or_newer(saved: Dict[str, Any], remembered: Dict[str, Any]) -> bool:
+    """저장된 기록이 기억한 판단과 같거나 더 나중 것인지. 다시 판단한 메일은 예전 기록이 그대로 남아 있을 수 있다."""
+    def utc(t: datetime) -> datetime:
+        return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
+    try:
+        return utc(saved["created_at"]) >= utc(remembered["created_at"])
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def save_email_event_snapshot(
     email_id: str,
     subject: str,
@@ -732,19 +742,21 @@ def get_email_event(email_id: str) -> Optional[Dict[str, Any]]:
     
     try:
         doc_ref = db.collection(COLLECTION_EMAIL_EVENTS).document(email_event_doc_id(email_id))
-        doc = doc_ref.get()
-        if doc.exists:
-            _unsaved_events.pop(email_id, None)
-            return doc.to_dict()
+        doc = doc_ref.get(**QUICK)
+        saved = doc.to_dict() if doc.exists else None
         remembered = _unsaved_events.get(email_id)
-        if remembered:  # 판단은 했는데 적지 못한 메일 → 다시 적어 보고, 안 되면 기억한 것을 쓴다
-            try:
-                doc_ref.create(remembered, **QUICK)
-                _unsaved_events.pop(email_id, None)
-            except Exception as e:
-                logger.warning(f"Email event {email_id[:30]} is still only in memory: {e}")
-            return dict(remembered)
-        return None
+        if not remembered:
+            return saved
+        if saved and (_same_or_newer(saved, remembered) or saved.get("manually_triggered") or saved.get("manually_blocked")):
+            _unsaved_events.pop(email_id, None)  # 그 사이에 적혔거나 관리자가 직접 정했다
+            return saved
+        # 판단은 했는데 적지 못한 메일 → 다시 적어 보고, 안 되면 기억한 것을 쓴다
+        try:
+            (doc_ref.set if saved else doc_ref.create)(remembered, **QUICK)
+            _unsaved_events.pop(email_id, None)
+        except Exception as e:
+            logger.warning(f"Email event {email_id[:30]} is still only in memory: {e}")
+        return dict(remembered)
     except Exception as e:
         logger.error(f"Firestore error in get_email_event({email_id}): {e}")
         raise  # Firestore 오류는 호출자에서 처리 (None과 구분 필요)

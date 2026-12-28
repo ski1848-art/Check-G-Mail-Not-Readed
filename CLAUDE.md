@@ -82,6 +82,7 @@ Cloud Scheduler (5분) → POST /run-batch
 > **두 번 보내기 방지**: Slack 전송은 반드시 `main.deliver_once()`(또는 같은 claim 순서)를 거친다. 전송한 뒤에만 기록하면 배치가 겹칠 때 두 번 간다.
 > **차단은 본인에게만**: AI에게 보여주는 차단 목록에서 '같은 발신자' 것은 뺀다(동료에게 번짐 방지). 목록 전체나 AI 지시문의 문구를 지우면 다른 메일의 판단까지 달라지므로, 바꿀 때는 실제 메일로 전후를 비교한다.
 > **재발 방지**: 일일 한도 외에 월 비용 상한(`MONTHLY_LIMIT_COST_USD`)과 사용량 급증 감지(`SettingsStore.check_usage_spike` — 최근 평균 대비 총비용/통당 비용 급증 시 Slack 알림)를 적용한다.
+> **저장소 고장 때의 비용**: AI를 부른 직후 바로 사용량을 센다(`_record_llm_usage`). 적지 못한 사용량(`SettingsStore._unsaved`)과 판단 결과(`learning_store._unsaved_events`)는 서버가 기억해 한도와 중복 판단 방지가 계속 작동하고, 다음 한도 확인 때 다시 적는다. 사용량은 '더하기'라서 다시 보내면 두 번 더해질 수 있으므로 반드시 번호(`usage_writes`)와 함께 적는다. 사용량을 읽거나 적지 못하면 0이 아니라 '모름'으로 보고 AI를 부르지 않는다. 이 흐름을 고치면 `tests/test_storage_outage_cost.py`로 고장을 내서 확인한다.
 
 ---
 

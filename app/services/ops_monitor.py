@@ -95,6 +95,7 @@ class OpsMonitor:
         self.slack_service = slack_service
         self._told = set()                       # 이 서버가 이미 알린 것 (저장소가 고장 나도 5분마다 반복하지 않도록)
         self._failures = 0
+        self._skipping = False                    # 바로 앞 배치를 한도 초과·일시 중지로 건너뛰었는지
         self._last_ok: Optional[datetime] = None  # 저장소를 못 읽을 때 쓰는 마지막 정상 시각
         self._open: Optional[datetime] = None     # 저장하지 못한 open
 
@@ -150,7 +151,7 @@ class OpsMonitor:
     # ── 1·2. 건너뛴 배치 ──────────────────────────────
     @_never_raise
     def on_skip(self, settings, status: Dict[str, Any], reason: str) -> None:
-        self._failures = 0  # 상태는 읽었으므로 '연달아 실패'가 아니다
+        self._failures, self._skipping = 0, True  # 상태는 읽었으므로 '연달아 실패'가 아니다
         if status.get("enabled", True):
             monthly = reason.startswith("월")
             wait = "다음 달 1일이 되면" if monthly else "밤 12시가 지나면"
@@ -180,7 +181,8 @@ class OpsMonitor:
         # (일시 중지해 둔 동안에는 오래된 시각이라, 한 번 못 읽은 것만으로 '멈췄다'고 알리게 된다)
         saved = _parse(status.get("last_batch_at"))
         last = saved or self._last_ok
-        stopped = self._now() - saved >= FAILURE_AFTER if saved else self._failures >= 3
+        # 한도 초과 등으로 건너뛰던 중에는 마지막 정상 시각이 오래된 것이 당연하므로 그때도 횟수로 본다
+        stopped = self._now() - saved >= FAILURE_AFTER if saved and not self._skipping else self._failures >= 3
         if not stopped:
             return
         why = str(error) if isinstance(error, BatchStoppedError) else f"프로그램 오류 ({type(error).__name__})"
@@ -196,7 +198,7 @@ class OpsMonitor:
     @_never_raise
     def on_success(self, settings, status_before: Dict[str, Any]) -> None:
         now, last = self._now(), _parse(status_before.get("last_batch_at"))
-        self._failures, self._last_ok = 0, now
+        self._failures, self._skipping, self._last_ok = 0, False, now
         saved = None
         try:
             ref = self._doc(settings, OPS_ALERTS_DOC)

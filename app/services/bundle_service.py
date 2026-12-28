@@ -31,6 +31,7 @@ from urllib.parse import quote
 from app.config import Config
 from app.core.business_mail import NOTIFY, classify_app_review, urgent_kind
 from app.models import GmailEvent, NotificationTarget
+from app.services.settings_store import QUICK
 from app.services.slack_service import KST, escape_mrkdwn, to_kst
 from app.utils.logger import get_logger
 
@@ -109,7 +110,7 @@ class BundleService:
         if not self.available():
             return []
         return [(d.to_dict() or {}).get("target_id") for d in
-                self.db.collection(COLLECTION_BUNDLE_QUEUE).where("message_id", "==", message_id).stream()]
+                self.db.collection(COLLECTION_BUNDLE_QUEUE).where("message_id", "==", message_id).stream(**QUICK)]
 
     # ── 보내기 ────────────────────────────────────────
     def send_due(self, now: Optional[datetime] = None) -> int:
@@ -119,7 +120,7 @@ class BundleService:
         now = now or self._now()
         if is_night(now):  # 멈췄다가 새벽에 다시 켜졌어도 밀린 묶음은 아침에 보낸다
             return 0
-        due = self.db.collection(COLLECTION_BUNDLE_QUEUE).where("received_at", "<", last_bundle_time(now)).stream()
+        due = self.db.collection(COLLECTION_BUNDLE_QUEUE).where("received_at", "<", last_bundle_time(now)).stream(**QUICK)
         people: Dict[Tuple[str, str], list] = OrderedDict()
         for doc in due:
             d = doc.to_dict() or {}

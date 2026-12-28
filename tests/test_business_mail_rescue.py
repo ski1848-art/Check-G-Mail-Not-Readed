@@ -265,7 +265,7 @@ class _FakeDb:
         self.uid = value
         return self
 
-    def stream(self):
+    def stream(self, **_):
         return [_FakeDoc(self.store, k) for k, v in list(self.store.items()) if v["user_id"] == self.uid]
 
     def batch(self):
@@ -705,7 +705,7 @@ def test_admin_block_corrects_a_mistaken_keep_notifying(flow, db, monkeypatch):
 
 
 def test_preferences_never_look_empty_when_storage_is_down(db, monkeypatch):
-    monkeypatch.setattr(db, "stream", lambda: (_ for _ in ()).throw(RuntimeError("503")))
+    monkeypatch.setattr(db, "stream", lambda **_kw: (_ for _ in ()).throw(RuntimeError("503")))
     with pytest.raises(RuntimeError):
         ls.get_user_preferences("U1")
     monkeypatch.setattr(ls, "_get_firestore_client", lambda: None)

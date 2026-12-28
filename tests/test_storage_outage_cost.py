@@ -2,6 +2,7 @@
 
 읽기는 되고 쓰기만 안 되면 쓴 비용이 적히지 않아 한도가 걸리지 않고, 판단 결과도 남지 않아 5분마다 같은 메일을
 AI에 다시 보냈다. 판단 직후 '보냄 기록'을 읽다가 실패해도 같은 일이 생겼다. 실제 배치 코드에 고장을 내서 확인한다.
+쓰기가 안 되는 동안에는 동시에 처리하던 것(최대 15통)까지만 AI를 부르고 멈춘다.
 """
 import random
 import threading
@@ -16,6 +17,7 @@ from tests.fake_firestore import FakeFirestore
 from tests.test_bundle_and_ops import _event, batch, db, store, world  # noqa: F401
 
 ONE_MAIL = {"input_tokens": 1800, "output_tokens": 240}  # $0.0033 — 실제 메일 한 통 평균
+AT_ONCE = 15  # 배치 하나가 동시에 처리하는 메일 수
 WRITES = ("set", "create", "update", "delete")
 IS_ENABLED = ss.SettingsStore.is_system_enabled
 SENT = state_mod.FirestoreStateStore.PROCESSED_COLLECTION
@@ -28,10 +30,10 @@ def outage(batch, monkeypatch):  # noqa: F811
     import app.services.settings_store as settings_store
     monkeypatch.setattr(settings_store.SettingsStore, "is_system_enabled", IS_ENABLED)
     monkeypatch.setattr(main, "_record_llm_usage", RECORD)
-    monkeypatch.setattr(ls, "_unsaved_events", {})
     st = ss.SettingsStore()
-    for name, empty in (("_unsaved", ss.Counter()), ("_saving", ss.Counter()), ("_alerted", set())):
-        monkeypatch.setattr(st, name, empty)
+    batch.restart = lambda: [monkeypatch.setattr(*x) for x in (
+        (st, "_unsaved", {}), (st, "_late", set()), (st, "_alerted", set()), (ls, "_unsaved_events", {}))]
+    batch.restart()
     batch.st, batch.judged, lock = st, [], threading.Lock()
 
     def analyze(e, muted=None, noreply_kind=None):
@@ -59,7 +61,7 @@ def break_writes(d):
     d.failing = {(op, col) for op in WRITES for col in ("*", *EVERY)}
 
 
-EVERY = [ls.COLLECTION_EMAIL_EVENTS, "daily_usage", "monthly_usage", "system_control", SENT, "bundle_queue", ls.COLLECTION_AI_FAILURE_RETRIES]
+EVERY = [ls.COLLECTION_EMAIL_EVENTS, "daily_usage", "monthly_usage", "usage_writes", "system_control", SENT, "bundle_queue", ls.COLLECTION_AI_FAILURE_RETRIES]
 
 
 def test_healthy_storage_counts_each_mail_once(outage):
@@ -67,18 +69,18 @@ def test_healthy_storage_counts_each_mail_once(outage):
     for _ in range(4):
         assert outage.run().json["status"] == "success"
     assert len(outage.judged) == 20 and outage.spent() == pytest.approx(20 * 0.0033) == pytest.approx(outage.spent("monthly_usage"))
-    assert not outage.st._unsaved and not outage.st._saving and not ls._unsaved_events
+    assert not outage.st._unsaved and not outage.st._late and not ls._unsaved_events
 
 
 def test_nothing_can_be_written(outage):
     """메일마다 한 번만 판단한다. 두 번 가지 않게 알림은 미뤄지고, 고장이 풀리면 한 번씩 가고 비용도 빠짐없이 적힌다."""
     outage.events = outage.mails(20)
     break_writes(outage.db)
-    for _ in range(12):
-        outage.run()
-    assert len(outage.judged) == 20 and outage.spent() == 0
-    assert outage.st.get_daily_usage()["calls"] == 20 and outage.st.get_monthly_usage()["cost_usd"] == pytest.approx(20 * 0.0033)
-    assert not outage.slack.cards
+    replies = [outage.run() for _ in range(12)]
+    paid = len(outage.judged)
+    assert paid <= AT_ONCE and outage.spent() == 0 and not outage.slack.cards
+    assert replies[-1].status_code == 500 and "저장소 문제" in replies[-1].json["message"] and not any("한도" in str(m) for m in outage.slack.ops)
+    assert outage.st.get_daily_usage()["calls"] == paid and outage.st.get_monthly_usage()["cost_usd"] == pytest.approx(paid * 0.0033)
     outage.db.failing = set()
     outage.events = outage.events + outage.mails(1, "b")
     for _ in range(3):
@@ -88,18 +90,57 @@ def test_nothing_can_be_written(outage):
     assert len(outage.db.docs(ls.COLLECTION_EMAIL_EVENTS)) == 21 and not ls._unsaved_events and not outage.st._unsaved
 
 
-@pytest.mark.parametrize("limit", [{"daily_limit_calls": 10}, {"daily_limit_cost_usd": 0.033}, {"monthly_limit_cost_usd": 0.033}])
-def test_limits_still_hold_when_nothing_can_be_written(outage, limit):
-    outage.limit(**limit)
+def test_restarts_during_the_outage_cost_little(outage):
+    """서버가 다시 켜지면 기억은 사라지지만, 켜질 때마다 메일 전부를 다시 판단하지는 않는다."""
+    outage.events = outage.mails(100)
     break_writes(outage.db)
-    for round_ in range(6):
-        outage.events = outage.events + outage.mails(20, f"r{round_}-")
-        last = outage.run()
-    assert 10 <= len(outage.judged) <= 25, "동시에 처리하던 것까지만"
-    assert last.json["status"] == "skipped" and "한도 초과" in last.json["reason"]
+    for _ in range(4):
+        outage.restart()
+        for _ in range(3):
+            outage.run()
+    assert len(outage.judged) <= 4 * AT_ONCE
 
 
-@pytest.mark.parametrize("broken", [("get", SENT), ("set", ls.COLLECTION_EMAIL_EVENTS), ("set", "daily_usage")])
+def test_writes_that_stop_in_the_middle_of_a_batch(outage, monkeypatch):
+    outage.events, real = outage.mails(100), outage.st.increment_daily_usage
+
+    def stops(*a, **k):
+        if len(outage.judged) >= 30:
+            break_writes(outage.db)
+        return real(*a, **k)
+    monkeypatch.setattr(outage.st, "increment_daily_usage", stops)
+    for _ in range(5):
+        outage.run()
+    assert len(outage.judged) <= 30 + AT_ONCE and len(set(outage.judged)) == len(outage.judged)
+
+
+@pytest.mark.parametrize("limit", [{"daily_limit_calls": 10}, {"daily_limit_cost_usd": 0.033}, {"monthly_limit_cost_usd": 0.033}])
+def test_unsaved_usage_counts_toward_the_limits(outage, limit):
+    status = {"enabled": True, "daily_limit_calls": 1000, "daily_limit_cost_usd": 5.0, "monthly_limit_cost_usd": 30.0, **limit}
+    break_writes(outage.db)
+    assert not outage.st.increment_daily_usage(10, 0.034, 18000, 2400)
+    assert outage.st.is_system_enabled(status) == (False, ss.USAGE_UNKNOWN), "적지 못하는 동안에는 새 비용을 쓰지 않는다"
+    assert True in (outage.st.check_daily_limit_exceeded(status)[0], outage.st.check_monthly_limit_exceeded(status)[0])
+    outage.db.failing = set()
+    enabled, reason = outage.st.is_system_enabled(status)
+    assert not enabled and "한도 초과" in reason and outage.spent() == pytest.approx(0.034), "풀리면 먼저 적고 한도를 본다"
+
+
+def test_usage_saved_while_reading_is_not_missed(outage, monkeypatch):
+    """저장소를 읽는 사이에 다른 쪽이 막 적어도 합계가 실제보다 적게 보이면 안 된다."""
+    st, d = outage.st, outage.db
+    st._unsaved["1"] = (st._get_today_key(), {"calls": 5, "cost_usd": 0, "input_tokens": 0, "output_tokens": 0})
+    real = d.maybe_fail
+
+    def other_side_finishes(op, col):
+        if (op, col) == ("get", "daily_usage"):
+            st._unsaved.clear()  # 저장은 이 읽기 바로 뒤에 끝났다
+        real(op, col)
+    monkeypatch.setattr(d, "maybe_fail", other_side_finishes)
+    assert st.get_daily_usage()["calls"] == 5
+
+
+@pytest.mark.parametrize("broken", [("get", SENT), ("set", ls.COLLECTION_EMAIL_EVENTS)])
 def test_one_kind_of_record_fails(outage, broken):
     outage.events = outage.mails(15)
     outage.db.failing = {broken, ("create", broken[1])} if broken[0] == "set" else {broken}
@@ -167,8 +208,8 @@ def test_half_read_history_is_not_remembered(outage):
 def test_total_is_exact_with_many_threads_and_random_failures(monkeypatch):
     d, st, rnd = FakeFirestore(), ss.SettingsStore(), random.Random(7)
     monkeypatch.setattr(st, "db", d)
-    for name in ("_unsaved", "_saving"):
-        monkeypatch.setattr(st, name, ss.Counter())
+    monkeypatch.setattr(st, "_unsaved", {})
+    monkeypatch.setattr(st, "_late", set())
     real = d.maybe_fail
 
     def sometimes(op, col):
@@ -180,7 +221,105 @@ def test_total_is_exact_with_many_threads_and_random_failures(monkeypatch):
     [t.start() for t in ts], [t.join() for t in ts]
     assert st.get_daily_usage()["calls"] == 300 and st.get_monthly_usage()["calls"] == 300
     d.maybe_fail = real
-    assert st.increment_daily_usage(1, 0.0033, 1800, 240)
+    assert st.increment_daily_usage(1, 0.0033, 1800, 240) and st._save_late_usage()
     for col in ("daily_usage", "monthly_usage"):
         assert [(x["calls"], round(x["cost_usd"], 6), x["input_tokens"]) for x in d.docs(col).values()] == [(301, round(301 * 0.0033, 6), 301 * 1800)]
     assert not st._unsaved
+
+
+def test_late_answers_are_not_added_twice(outage):
+    """저장은 됐는데 응답만 늦으면 실패로 보여 다시 보낸다. 그때마다 더해지면 한도에 한참 못 미쳐도 알림이 멈춘다."""
+    outage.db.failing = {("late", "daily_usage")}
+    for i in range(6):
+        outage.events = outage.events + outage.mails(3, f"r{i}-")
+        assert outage.run().json["status"] == "success"
+    assert len(outage.judged) == 18 and outage.st.get_daily_usage()["calls"] in (18, 18 + len(outage.st._late))
+    outage.db.failing = set()
+    outage.run()
+    for col in ("daily_usage", "monthly_usage"):
+        assert [d["calls"] for d in outage.db.docs(col).values()] == [18]
+
+
+def test_usage_is_written_after_recovery_without_new_mail(outage):
+    """한도에 걸렸거나 새 메일이 없어도, 저장소가 살아나면 기억해 둔 사용량을 적는다 (서버가 바뀌면 사라지므로)."""
+    outage.limit(daily_limit_calls=1)
+    outage.events = outage.mails(15)
+    outage.db.failing = {("set", "daily_usage")}
+    outage.run()
+    paid = len(outage.judged)
+    assert paid >= 1 and outage.spent() == 0
+    outage.db.failing = set()
+    assert outage.run().json["status"] == "skipped" and outage.spent() == pytest.approx(paid * 0.0033)
+    outage.restart()
+    outage.run()
+    assert len(outage.judged) == paid
+
+
+def test_mail_judged_again_is_not_judged_every_batch(outage, monkeypatch):
+    """'무시'로 저장된 메일을 다시 판단했는데 적지 못하면, 옛 기록이 아니라 새 판단을 쓴다."""
+    outage.events = outage.mails(3)
+    decide = {"now": "silent"}
+    monkeypatch.setattr(ls, "get_user_decision", lambda *a, **k: decide["now"])
+    outage.run()
+    assert not outage.judged and all(d["muted_only"] for d in outage.db.docs(ls.COLLECTION_EMAIL_EVENTS).values())
+    decide["now"] = None  # 직원이 차단을 풀었다
+    outage.db.failing = {("set", ls.COLLECTION_EMAIL_EVENTS), ("create", ls.COLLECTION_EMAIL_EVENTS)}
+    for _ in range(6):
+        outage.run()
+    assert len(outage.judged) == 3
+    outage.db.failing = set()
+    outage.run()
+    assert len(outage.judged) == 3 and not ls._unsaved_events
+    assert all(d["final_category"] == "notify" for d in outage.db.docs(ls.COLLECTION_EMAIL_EVENTS).values())
+
+
+@pytest.mark.parametrize("flag", ["manually_triggered", "manually_blocked"])
+def test_what_the_admin_did_wins_over_the_remembered_judgment(outage, flag):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    ref = outage.db.collection(ls.COLLECTION_EMAIL_EVENTS).document(ls.email_event_doc_id("<m@x>"))
+    ref.set({"final_category": "silent", "created_at": now - timedelta(hours=1), flag: True})
+    ls._unsaved_events["<m@x>"] = {"final_category": "notify", "created_at": now.replace(tzinfo=None)}
+    assert ls.get_email_event("<m@x>")[flag] and not ls._unsaved_events
+
+
+def test_unreadable_limits_in_the_middle_hold_the_mail(outage, monkeypatch):
+    """배치 도중 상태를 못 읽으면, 관리자가 낮춰 둔 한도나 일시 중지를 모른 채 기본 한도로 계속하지 않는다."""
+    outage.limit(daily_limit_calls=1)
+    outage.events, real, reads = outage.mails(20), outage.db.maybe_fail, []
+
+    def fails_after_first(op, col):
+        if (op, col) == ("get", "system_control"):
+            reads.append(1)
+            if len(reads) > 1:
+                raise RuntimeError("down")
+        real(op, col)
+    monkeypatch.setattr(outage.db, "maybe_fail", fails_after_first)
+    outage.run()
+    assert not outage.judged
+
+
+def test_broken_summary_still_counts_and_is_not_repeated(outage, monkeypatch):
+    """요약을 받은 뒤 정리하다 오류가 나도 비용은 세고 판단은 저장한다 (알림은 요약 없이 간다)."""
+    from app.core import classifier
+    monkeypatch.setattr(classifier, "split_todo", lambda *a: 1 / 0)
+    outage.events = outage.mails(4)
+    for _ in range(4):
+        outage.run()
+    assert len(outage.judged) == 4 and outage.st.get_daily_usage()["calls"] == 4 and len(outage.slack.cards) == 8
+
+
+def test_key_for_gmail_survives_a_failed_connection(monkeypatch):
+    """저장소 연결에 실패해도 메일함용 열쇠(환경변수)는 되돌아와 있어야 다시 연결됐을 때 메일을 읽는다."""
+    import os
+    import google.auth
+    from app.services.routing_store import RoutingStore
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", '{"test": 1}')
+    monkeypatch.setattr(ss.Config, "FIRESTORE_PROJECT_ID", "p")
+    monkeypatch.setattr(google.auth, "default", lambda *a, **k: 1 / 0)
+    st, before = ss.SettingsStore(), ss.SettingsStore().db
+    st._connect()
+    assert os.environ["GOOGLE_APPLICATION_CREDENTIALS"] == '{"test": 1}' and st.db is before
+    monkeypatch.setattr(RoutingStore, "_instance", None, raising=False)
+    RoutingStore()
+    assert os.environ["GOOGLE_APPLICATION_CREDENTIALS"] == '{"test": 1}'

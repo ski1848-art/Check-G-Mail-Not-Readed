@@ -44,6 +44,7 @@ class RoutingStore:
     def _init_store(self):
         self.db = None
         if Config.FIRESTORE_PROJECT_ID:
+            creds_backup = None
             try:
                 logger.info(f"Initializing Firestore client for project: {Config.FIRESTORE_PROJECT_ID}")
                 # Cloud Run에서 GOOGLE_APPLICATION_CREDENTIALS가 Secret으로 주입되면
@@ -62,14 +63,13 @@ class RoutingStore:
                 # 메타데이터 서버 기반 인증 사용
                 credentials, project = google.auth.default()
                 self.db = firestore.Client(project=Config.FIRESTORE_PROJECT_ID, credentials=credentials)
-                
-                # 환경변수 복원 (Gmail Service에서 사용)
-                if creds_backup:
-                    os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds_backup
-                
                 logger.info(f"Firestore client initialized successfully for project: {Config.FIRESTORE_PROJECT_ID}")
             except Exception as e:
                 logger.error(f"Failed to initialize Firestore client: {e}", exc_info=True)
+            finally:
+                # 환경변수 복원 (Gmail Service에서 사용) — 연결에 실패해도 되돌려야 한다
+                if creds_backup:
+                    os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = creds_backup
         else:
             logger.warning("FIRESTORE_PROJECT_ID not set. Firestore routing disabled.")
         

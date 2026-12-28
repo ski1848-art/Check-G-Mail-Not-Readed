@@ -58,7 +58,7 @@ class Classifier:
             "spam_keywords": dynamic_settings.get("spam_keywords", spam_config.get("spam_keywords", [])),
             "urgent_keywords": dynamic_settings.get("urgent_keywords", spam_config.get("urgent_keywords", [])),
             "noreply_patterns": dynamic_settings.get("noreply_patterns", spam_config.get("noreply_patterns", [])),
-            "score_threshold_notify": dynamic_settings.get("score_threshold_notify", Config.SCORE_THRESHOLD_NOTIFY)
+            "score_threshold_notify": float(dynamic_settings.get("score_threshold_notify", Config.SCORE_THRESHOLD_NOTIFY))  # 잘못된 값이면 AI를 부르기 전에 멈춘다
         }
 
     def _validate_summary(self, summary: Optional[str]) -> Optional[str]:
@@ -83,7 +83,11 @@ class Classifier:
     def _summarize(self, event: GmailEvent) -> tuple:
         """Returns: (요약, 할 일 한 줄, usage). 요약이나 할 일이 없으면 각각 None."""
         text, usage = self.llm_service.summarize_email(event)
-        summary, todo = split_todo(text, self.llm_service.summary_source(event))
+        try:
+            summary, todo = split_todo(text, self.llm_service.summary_source(event))
+        except Exception as e:  # 비용은 이미 나갔다 — 여기서 멈추면 집계도 저장도 안 되고 5분마다 다시 부른다
+            logger.error(f"[{event.message_id}] Could not read the summary: {e}")
+            summary, todo = None, None
         return self._validate_summary(summary), todo, usage
 
     def classify(self, event: GmailEvent, muted_patterns: Optional[Dict[str, Any]] = None) -> AnalysisResult:

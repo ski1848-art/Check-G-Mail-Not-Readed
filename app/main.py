@@ -137,7 +137,8 @@ def run_batch():
         if status.get("unknown"):  # 실제 한도·일시 중지 여부를 모르는 채로 진행하지 않는다
             raise BatchStoppedError("저장소에 연결하지 못했습니다")
         enabled, reason = settings.is_system_enabled(status)
-        if reason == USAGE_UNKNOWN:  # 한도 초과가 아니라 저장소 고장
+        if reason == USAGE_UNKNOWN:  # 한도 초과가 아니라 저장소 고장. 이미 쌓인 묶음은 AI 비용 없이 보낼 수 있다
+            _send_due_bundles()
             raise BatchStoppedError(reason)
         
         if not enabled:
