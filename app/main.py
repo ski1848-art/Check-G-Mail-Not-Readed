@@ -720,6 +720,8 @@ def _hand_over_attachments(job: dict, host: str, notice: str) -> None:
         return  # 저쪽에서 아직 처리 중일 수 있다
     except Exception as e:
         why = type(e).__name__
+    finally:
+        attachment_service.handed_over(job)
     # 여기서 직접 보내지 않는다 — 이미 올라간 파일이 두 번 가거나, CPU가 끊겨 말없이 멈출 수 있다
     logger.error(f"[SLACK] /send-attachments failed: {why}")
     attachment_service.remove_notice(job["channel"], notice)

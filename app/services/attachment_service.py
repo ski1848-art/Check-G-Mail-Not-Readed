@@ -17,6 +17,7 @@ attachment_service.py - 알림 카드의 [첨부 받기] 처리
   - 서버 메모리가 512MB라 한 번에 한 사람 것만, 파일도 하나씩 처리하고 큰 파일은 Gmail에서 받게 안내한다.
 """
 import threading
+import time
 import uuid
 from typing import Callable, List, Optional, Tuple
 
@@ -29,6 +30,8 @@ logger = get_logger("attachment_service")
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 이보다 크면 Gmail에서 직접 받게 한다
 MAX_WAITING = 4  # 동시에 받아 둘 카드 수 — 기다리는 요청이 서버 자리(8개)를 다 차지해 다른 버튼이 멈추지 않게
+HANDED_SECONDS = 60  # 다른 서버에 넘긴 카드를 기억하는 시간 — 그사이 또 누르면 두 번 올라간다 (새 서버가 켜져 끝내기까지 실측 23초)
+NOTICE_SECONDS = 10  # 다 올린 뒤 늦은 "가져오는 중" 댓글을 기다려 주는 한도
 HOLD_SECONDS = 500  # 붙잡아 두는 요청이 기다리는 한도 (Cloud Run 요청 제한 540초보다 짧게)
 
 
@@ -39,7 +42,7 @@ class _Task:
         self.card = card
         self.notice = notice  # "가져오는 중" 댓글 번호
         self.committed = False  # 슬랙에 올리기 시작함 — 이제 넘길 수 없다
-        self.gave_up = False
+        self.closed = False  # 끝났거나 넘김 — 이 뒤에 올라간 "가져오는 중"은 올린 쪽이 스스로 지운다
         self.held = threading.Event()  # 붙잡아 두는 요청이 이 서버에 도착했거나, 일이 끝남
         self.done = threading.Event()
 
@@ -52,10 +55,15 @@ class AttachmentService:
         self._one_at_a_time = threading.Semaphore(1)
         self._lock = threading.Lock()
         self._busy = {}  # 카드 → _Task. 연달아 눌러도 한 번만 올린다
+        self._handed = {}  # 다른 서버에 넘긴 카드 → 넘긴 시각
 
     # ── 시작 ────────────────────────────────────────
     def start(self, job: dict) -> Optional[_Task]:
-        """이 서버에서 바로 시작하고 돌아온다. 이미 하고 있는 카드거나 몰려 있으면 None."""
+        """이 서버에서 바로 시작하고 돌아온다. 이미 하고 있거나 방금 다른 서버에 넘긴 카드, 몰려 있을 때는 None."""
+        with self._lock:
+            handed_at = self._handed.get((job["channel"], job["thread_ts"]))
+        if handed_at is not None and time.monotonic() - handed_at < HANDED_SECONDS:
+            return None
         task = self._take(job)
         if task:
             notice = threading.Thread(target=self._post_notice, args=(task,), daemon=True)
@@ -94,8 +102,16 @@ class AttachmentService:
             if task.committed or self._busy.get(task.card) is not task:
                 return None
             del self._busy[task.card]
-            task.gave_up = True
+            now = time.monotonic()
+            self._handed = {c: t for c, t in self._handed.items() if now - t < HANDED_SECONDS}
+            self._handed[task.card] = now
+            task.closed = True
             return task.notice
+
+    def handed_over(self, job: dict) -> None:
+        """넘긴 일이 끝났다(성공이든 실패든). 이제 다시 누르면 새로 시작한다."""
+        with self._lock:
+            self._handed.pop((job["channel"], job["thread_ts"]), None)
 
     def _take(self, job: dict, notice: str = "") -> Optional[_Task]:
         card = (job["channel"], job["thread_ts"])
@@ -136,8 +152,11 @@ class AttachmentService:
             if text:
                 self.say(channel, thread_ts, text)
             if notice:
-                notice.join(10)
-            self.remove_notice(channel, task.notice)
+                notice.join(NOTICE_SECONDS)
+            with self._lock:
+                task.closed = True
+                posted = task.notice
+            self.remove_notice(channel, posted)
             return bool(uploaded)
         finally:
             with self._lock:
@@ -207,7 +226,7 @@ class AttachmentService:
         notice = self.say(*task.card, "첨부파일을 가져오는 중입니다. 잠시만 기다려 주세요.")
         with self._lock:
             task.notice = notice
-            too_late = task.gave_up  # 번호를 넘기지 못했으니 여기서 지운다
+            too_late = task.closed  # 지울 사람이 번호를 받지 못했으니 여기서 지운다
         if too_late:
             self.remove_notice(task.card[0], notice)
 

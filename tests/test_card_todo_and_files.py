@@ -471,6 +471,32 @@ def test_late_wait_notice_removes_itself_after_hand_over(sender):
     assert _until(lambda: c.said and not c.shown) and not c.done
 
 
+def test_late_wait_notice_removes_itself_after_a_normal_finish(sender, monkeypatch):
+    monkeypatch.setattr(att, "NOTICE_SECONDS", 0.05)
+    s, c = sender([F("a.pdf")])
+    post, original = threading.Event(), c.chat_postMessage
+    c.chat_postMessage = lambda **k: (post.wait(5), original(**k))[-1]
+    task = s.start(JOB)
+    assert task.done.wait(5) and len(c.done) == 1 and not c.said
+    post.set()
+    assert _until(lambda: c.said and not c.shown)
+
+
+def test_pressing_again_while_another_server_is_on_it_does_nothing(sender, monkeypatch):
+    """넘긴 서버가 카드를 잊으면, 기다리다 한 번 더 눌렀을 때 두 서버가 각각 올린다."""
+    s, c = sender([F("a.pdf")])
+    started, go = _slow(s)
+    task = s.start(JOB); started.wait(5)
+    s.give_up(task); go.set(); assert task.done.wait(5)
+    assert s.start(JOB) is None and s.start({**JOB, "thread_ts": "다른 카드"})
+    assert s.send(JOB), "넘긴 일이 이 서버로 돌아오면 한다"
+    s.handed_over(JOB)
+    again = s.start(JOB)
+    assert again and again.done.wait(5), "다 끝난 뒤에는 다시 받을 수 있다"
+    s._handed[("D1", "1.2")] = time.monotonic() - att.HANDED_SECONDS - 1
+    assert s.start(JOB), "끝났다는 답을 못 받아도 영영 막히지는 않는다"
+
+
 def test_wait_notice_is_removed_even_if_the_other_server_is_already_on_it(sender):
     s, c = sender([F("a.pdf")])
     started, go = _slow(s)
@@ -657,6 +683,7 @@ def test_on_a_local_computer_nothing_is_called(cloud, monkeypatch):
 def test_failed_hand_over_is_told(cloud):
     s, c, calls, _ = cloud(lands_from=99, slow=0.8, status=503)
     assert _until(lambda: any("다시 눌러" in t for t in c.shown.values())) and len(c.shown) == 1 and not c.done
+    assert not s._handed, "다시 누르라고 했으니 누르면 시작해야 한다"
 
 
 def test_timeout_does_not_send_the_same_files_again(monkeypatch):
