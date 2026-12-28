@@ -655,6 +655,8 @@ def _may_get_files(user_id: str, channel: str, owner: str, message_id: str) -> b
     receivers = {t.target_id for t in router.get_targets(SimpleNamespace(recipients=[], owner=owner))}
     if receivers & {user_id, channel}:
         return True
+    if not receivers and Config.ROUTING_SOURCE == "firestore" and not router.routing_store.get_all_monitored_emails():
+        raise RuntimeError("담당자 목록을 읽지 못함")  # '담당이 아님'이 아니라 '잠시 뒤 다시'로 안내된다
     from app.services.learning_store import get_email_event
     sent_by_admin = (get_email_event(message_id) or {}).get("manual_targets") or []  # 관리자가 [알림 전송]으로 직접 보내 준 사람
     return user_id in sent_by_admin or channel in sent_by_admin

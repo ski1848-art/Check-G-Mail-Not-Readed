@@ -221,10 +221,18 @@ class GmailService:
             return GmailEvent(
                 timestamp=timestamp, message_id=message_id, subject=subject, sender=sender,
                 owner=owner_email, event_type='UNREAD',
-                attachments=[f['name'] for f in self._attachment_parts(message.get('payload', {}))],
+                attachments=self._attachment_names(message.get('payload', {})),
                 raw_data=raw_data
             )
         except Exception: return None
+
+    @classmethod
+    def _attachment_names(cls, payload: dict) -> List[str]:
+        try:
+            return [f['name'] for f in cls._attachment_parts(payload)]
+        except Exception as e:  # 첨부 이름을 못 읽는다고 메일 알림까지 빠지면 안 된다
+            logger.error(f"Could not list attachments: {type(e).__name__}: {e}")
+            return []
 
     @classmethod
     def _attachment_parts(cls, payload: dict) -> List[dict]:
@@ -249,8 +257,8 @@ class GmailService:
         messages = self._get_gmail_client_for_user(user_email).users().messages()
         gmail_id = message_id
         if '@' in message_id or message_id.startswith('<'):  # Message-ID가 없는 메일은 Gmail 내부 번호로 저장돼 있다
-            if re.search(r'\s', message_id):
-                return []  # 번호는 보낸 쪽이 정하는 값이라, 띄어쓰기로 다른 검색 조건을 끼워 넣지 못하게 한다
+            if re.search(r'[\s(){}"]', message_id):
+                return []  # 번호는 보낸 쪽이 정하는 값이라, 띄어쓰기나 괄호로 다른 검색 조건을 끼워 넣지 못하게 한다
             found = messages.list(userId='me', q=f'rfc822msgid:{message_id} -in:spam', maxResults=1, includeSpamTrash=True).execute().get('messages')
             if not found:
                 return []

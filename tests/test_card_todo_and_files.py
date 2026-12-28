@@ -343,11 +343,49 @@ def test_who_may_get_files(monkeypatch):
     record = {}
     monkeypatch.setattr(main.router, "get_targets", lambda e: [SimpleNamespace(target_id=t) for t in {"team@x": ["U1", "C9"]}.get(e.owner, [])])
     monkeypatch.setattr(learning_store, "get_email_event", lambda mid: record)
+    monkeypatch.setattr(main.Config, "ROUTING_SOURCE", "firestore")
+    monitored = ["team@x"]
+    monkeypatch.setattr(main.router, "routing_store", SimpleNamespace(get_all_monitored_emails=lambda: monitored))
     assert main._may_get_files("U1", "D1", "team@x", "m") and main._may_get_files("U7", "C9", "team@x", "m"), "담당자, 담당 채널"
     assert not main._may_get_files("U2", "D2", "team@x", "m") and not main._may_get_files("U1", "D1", "other@x", "m")
     record["manual_targets"] = ["U2"]
     assert main._may_get_files("U2", "D2", "team@x", "m"), "관리자가 직접 보내 준 메일은 받은 사람이 꺼낼 수 있다"
     assert not main._may_get_files("U3", "D3", "team@x", "m"), "다른 사람에게 보내 준 것으로 전 담당자가 꺼낼 수는 없다"
+    monitored.clear()  # 담당자 목록을 아예 못 읽었을 때는 '담당이 아님'이 아니라 '잠시 뒤 다시'
+    with pytest.raises(RuntimeError):
+        main._may_get_files("U1", "D1", "other@x", "m")
+
+
+def test_big_files_say_wait_first(sender):
+    s, c = sender([F("a.pdf", att.SLOW_BYTES + 1)])
+    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1") and "가져오는 중" in c.said[0]
+    s, c = sender([F("a.pdf")])
+    assert s.send("<m@x>", "o@x", "D1", "1.2", "U1") and not c.said
+
+
+def test_unreadable_attachment_list_does_not_lose_the_mail(monkeypatch):
+    """첨부 이름을 못 읽는다고 메일 알림까지 빠지면 안 된다."""
+    from app.services.gmail_service import GmailService
+    assert GmailService._attachment_names({"parts": [{"filename": "a.pdf", "headers": None, "body": {"attachmentId": "A", "size": 1}, "mimeType": None}]}) in ([], ["a.pdf"])
+    monkeypatch.setattr(GmailService, "_attachment_parts", staticmethod(lambda p: 1 / 0))
+    assert GmailService._attachment_names({}) == []
+
+
+@pytest.mark.parametrize("todo, due, source, want", [
+    ("참석 여부 회신", "오전 9시 30분", "오늘 오전 9시 30분까지 회신해 주세요. 정산서는 30일까지 보내 드립니다.", "참석 여부 회신 — 오전 9시 30분까지"),
+    ("회신", "12월 18일", "카드가 만료되었습니다. 12월 18일에 결제를 다시 시도합니다.", "회신"),
+    ("회신", "December 18", "your card has expired. We'll retry on December 18.", "회신"),
+    ("회신", "12월 11일", "2026-12-11 문의가 접수되었습니다. 마감 전 회신 부탁드립니다", "회신"),
+    ("회신", "12월 30일", "제출 마감: 2026. 12. 30. 까지입니다", "회신 — 12월 30일까지"),
+    ("12월 22일경까지 1월 15일까지 분량의 라인업 제시", "12월 22일경", "～1/15迄の分につきましては、～12/22頃までにご提示頂ければ", "12월 22일경까지 1월 15일까지 분량의 라인업 제시"),
+    ("없음 - 단순 안내 메일", "없음", "안내", None),
+    ("별도 조치 불필요", "없음", "안내", None),
+    ("N/A", "없음", "안내", None),
+    ("없는 재고 확인 후 회신", "없음", "재고 확인", "없는 재고 확인 후 회신"),
+    ("기한 내 납부", "없음", "잔액이 부족하여 자동이체가 미처리되었습니다. 납부해 주세요", "기한 내 납부"),
+])
+def test_last_review_cases(todo, due, source, want):
+    assert split_todo(f"할 일: {todo}\n기한: {due}", source)[1] == want
 
 
 def test_too_many_requests_are_asked_to_come_back(sender):

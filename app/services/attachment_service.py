@@ -21,6 +21,7 @@ from app.utils.logger import get_logger
 logger = get_logger("attachment_service")
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 이보다 크면 Gmail에서 직접 받게 한다
+SLOW_BYTES = 5 * 1024 * 1024  # 합쳐서 이보다 크면 시간이 걸리니 먼저 알린다 (20MB에 약 23초)
 MAX_WAITING = 4  # 동시에 받아 둘 카드 수 — 기다리는 요청이 서버 자리(8개)를 다 차지해 다른 버튼이 멈추지 않게
 
 
@@ -71,6 +72,8 @@ class AttachmentService:
         if not files:
             self.say(channel, thread_ts, "메일함에서 첨부파일을 찾지 못했습니다. 메일이 지워졌을 수 있습니다.")
             return False
+        if sum(f["size"] for f in files if f["size"] <= MAX_FILE_BYTES) > SLOW_BYTES:
+            self.say(channel, thread_ts, f"첨부파일 {len(files)}개를 가져오는 중입니다. 잠시만 기다려 주세요.")
         uploaded: List[dict] = []
         skipped: List[str] = []
         for file in files:
