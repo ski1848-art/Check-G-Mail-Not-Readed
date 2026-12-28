@@ -21,6 +21,7 @@ import os
 import json
 import base64
 import re
+import unicodedata
 import google.auth
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -220,9 +221,45 @@ class GmailService:
             return GmailEvent(
                 timestamp=timestamp, message_id=message_id, subject=subject, sender=sender,
                 owner=owner_email, event_type='UNREAD',
+                attachments=[f['name'] for f in self._attachment_parts(message.get('payload', {}))],
                 raw_data=raw_data
             )
         except Exception: return None
+
+    @classmethod
+    def _attachment_parts(cls, payload: dict) -> List[dict]:
+        """메일에 붙은 파일 목록 [{name, size, attachment_id, data}]. 본문에 박힌 그림(서명 로고 등)은 뺀다."""
+        found = []
+        body = payload.get('body') or {}
+        if payload.get('filename') and (body.get('attachmentId') or body.get('data')):
+            headers = {h['name'].lower(): h['value'].lower() for h in payload.get('headers', [])}
+            embedded = (payload.get('mimeType', '').startswith('image/') and 'content-id' in headers
+                        and not headers.get('content-disposition', '').startswith('attachment'))
+            if not embedded:
+                # 맥에서 보낸 한글 이름은 자모가 풀려(NFD) 있어 합쳐 준다. 줄바꿈 같은 제어 문자는 뺀다
+                name = ''.join(c for c in unicodedata.normalize('NFC', payload['filename']) if c.isprintable()).strip()
+                found.append({'name': name or '이름 없는 파일', 'size': body.get('size', 0),
+                              'attachment_id': body.get('attachmentId'), 'data': body.get('data')})
+        for part in payload.get('parts') or []:
+            found.extend(cls._attachment_parts(part))
+        return found
+
+    def list_attachments(self, message_id: str, user_email: str) -> List[dict]:
+        """메일 번호(Message-ID)로 첨부파일 목록을 다시 읽는다. 메일이 없으면 빈 목록."""
+        messages = self._get_gmail_client_for_user(user_email).users().messages()
+        found = messages.list(userId='me', q=f'rfc822msgid:{message_id}', maxResults=1, includeSpamTrash=True).execute().get('messages')
+        if not found:
+            return []
+        message = messages.get(userId='me', id=found[0]['id'], format='full').execute()
+        return [{**f, 'gmail_id': found[0]['id']} for f in self._attachment_parts(message.get('payload', {}))]
+
+    def read_attachment(self, file: dict, user_email: str) -> bytes:
+        """list_attachments가 돌려준 파일 하나의 내용."""
+        data = file.get('data')
+        if not data:
+            data = self._get_gmail_client_for_user(user_email).users().messages().attachments().get(
+                userId='me', messageId=file['gmail_id'], id=file['attachment_id']).execute()['data']
+        return base64.urlsafe_b64decode(data + '=' * (-len(data) % 4))
 
     def _extract_body_text(self, payload: dict) -> Optional[str]:
         """MIME 파트에서 본문 텍스트를 추출. text/plain 우선, text/html 폴백."""

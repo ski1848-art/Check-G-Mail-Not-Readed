@@ -37,6 +37,7 @@ from app.utils.logger import setup_logging, get_logger
 from app.utils.state_store import create_state_store
 from app.services.gmail_service import GmailService
 from app.services.slack_service import SlackService, build_silence_confirm, escape_mrkdwn, mail_kind_name
+from app.services.attachment_service import AttachmentService
 from app.services.bundle_service import BundleService
 from app.services.ops_monitor import BatchStoppedError, OpsMonitor, mailbox_problem
 from app.models import ProcessedResult, ImportanceCategory, GmailEvent, AnalysisResult, AnalysisSource, NotificationTarget
@@ -64,6 +65,7 @@ router = Router()                   # 이메일 → Slack 대상 라우팅
 slack_service = SlackService()       # Slack Bot 메시지 전송
 bundle_service = BundleService(state_store, slack_service)  # 새벽 알림·앱 심사 진행 소식 아침에 모아 보내기
 ops_monitor = OpsMonitor(state_store, slack_service)  # 멈춤·메일함 읽기 실패를 운영자에게 알림
+attachment_service = AttachmentService(slack_service, lambda: get_gmail_service())  # [첨부 받기] → 카드 댓글로 파일 전송
 
 from app.utils.ai_retry import AiFailureTracker
 ai_failure_tracker = AiFailureTracker(max_failures=Config.AI_FAILURE_MAX_RETRIES)  # AI 판단 실패 재시도 횟수
@@ -274,6 +276,7 @@ def trigger_notification():
             sender=event_dict.get('from_email'),
             recipients=[event_dict.get('to_email')],
             owner=event_dict.get('to_email'),
+            attachments=event_dict.get('attachments') or [],
             event_type='MANUAL_TRIGGER'
         )
         # Firestore에 저장된 summary와 reason을 가져와서 사용
@@ -284,6 +287,7 @@ def trigger_notification():
             category=ImportanceCategory.NOTIFY, 
             reason=saved_reason, 
             summary=saved_summary,
+            todo=event_dict.get('todo'),
             source=AnalysisSource.RULE
         )
 
@@ -481,6 +485,7 @@ def process_single_event(event) -> ProcessedResult:
             category=cached_category,
             reason=existing_event.get('reason', '이전 분석 결과 재사용'),
             summary=existing_event.get('summary'),
+            todo=existing_event.get('todo'),
             source=AnalysisSource.RULE,  # 캐시된 결과임을 표시
             bundle=bool(existing_event.get('bundled')),
             reused=True,
@@ -576,6 +581,7 @@ def process_single_event(event) -> ProcessedResult:
                 muted_only=all_muted,
                 bundled=analysis.bundle,
                 sent_at_once=analysis.bundle and not overnight and all(decisions.get(t.target_id) == "notify" for t in targets),
+                todo=analysis.todo, attachments=event.attachments,
             )
             logger.info(f"[{event.message_id[:30]}] Snapshot save result: {result}, tokens: in={input_tokens}, out={output_tokens}")
             
@@ -639,6 +645,40 @@ def _send_slack_response(response_url: str, data: dict):
         logger.info(f"[SLACK] response_url POST result: {resp.status_code}")
     except Exception as e:
         logger.error(f"[SLACK] response_url POST failed: {e}")
+
+def _hand_over_attachments(job: dict, host: str) -> None:
+    """[첨부 받기] 작업을 이 서비스의 /send-attachments 호출로 넘긴다.
+
+    Cloud Run은 요청을 처리하는 동안에만 CPU를 준다. 슬랙에는 3초 안에 답해야 하므로 답한 뒤 스레드에서
+    큰 파일을 옮기면 거의 멈춘다 — 따로 요청을 하나 열어 두면 그동안 CPU가 유지된다.
+    """
+    if os.environ.get("K_SERVICE") and Config.INTERNAL_API_KEY:
+        try:
+            resp = requests.post(f"https://{host}/send-attachments", json=job,
+                                 headers={"X-Internal-Key": Config.INTERNAL_API_KEY}, timeout=(5, 500))
+            if resp.status_code == 200:
+                return
+            logger.error(f"[SLACK] /send-attachments returned {resp.status_code}, sending directly")
+        except requests.exceptions.ReadTimeout:
+            return  # 저쪽에서 아직 처리 중일 수 있다 — 여기서 또 보내면 같은 파일이 두 번 간다
+        except Exception as e:
+            logger.error(f"[SLACK] /send-attachments call failed ({type(e).__name__}), sending directly")
+    attachment_service.send(**job)
+
+
+@app.route('/send-attachments', methods=['POST'])
+def send_attachments():
+    """메일 첨부파일을 카드의 댓글로 올린다 (_hand_over_attachments만 부르는 내부 기능)"""
+    auth_err = _check_internal_auth()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    job = {k: data.get(k) for k in ("message_id", "owner", "channel", "thread_ts")}
+    if not all(isinstance(v, str) and v for v in job.values()):
+        return jsonify({"success": False, "error": "message_id, owner, channel, thread_ts가 필요합니다"}), 400
+    # 실패 이유는 send가 카드 댓글로 알리므로 여기서는 처리했다는 뜻으로 200을 준다
+    return jsonify({"success": True, "data": {"sent": attachment_service.send(**job)}}), 200
+
 
 @app.route('/slack/interactive', methods=['POST', 'OPTIONS'])
 def slack_interactive():
@@ -876,6 +916,15 @@ def slack_interactive():
             elif action_id == 'open_gmail':
                 return '', 200
             
+            elif action_id == 'get_attachments':
+                v = json.loads(action['value'])
+                job = {"message_id": v["message_id"], "owner": v["owner"],
+                       "channel": payload["channel"]["id"], "thread_ts": payload["message"]["ts"]}
+                worker = threading.Thread(target=_hand_over_attachments, args=(job, request.host))
+                worker.start()
+                worker.join(1.5)  # 넘기는 요청이 출발할 때까지 기다린다 (슬랙 제한 3초 안)
+                return '', 200
+
             elif action_id == 'mark_as_read_gmail':
                 v = json.loads(action['value'])
                 message_id = v.get('message_id')

@@ -612,12 +612,15 @@ def save_email_event_snapshot(
     muted_only: bool = False,
     bundled: bool = False,
     sent_at_once: bool = False,
+    todo: Optional[str] = None,
+    attachments: Optional[List[str]] = None,
 ) -> bool:
     """
     메일 처리 결과를 Firestore에 스냅샷으로 저장.
     muted_only: 받는 사람이 모두 직접 차단한 유형이라 중요도를 판단하지 않고 '무시'로 적은 기록
     bundled: 바로 보내지 않고 아침에 모아 보내는 메일 (새벽 알림, 앱 심사 진행 소식)
     sent_at_once: 모아 보내는 메일이지만 받는 사람 모두 '앞으로도 받기'라 바로 보낸 기록 (관리자 화면 표시용)
+    todo, attachments: 할 일 한 줄과 첨부파일 이름 (나중에 다시 보내는 카드에도 똑같이 나오게)
     
     Returns:
         bool: 저장 성공 여부
@@ -661,6 +664,10 @@ def save_email_event_snapshot(
             doc_data["bundled"] = True
         if sent_at_once:
             doc_data["sent_at_once"] = True
+        if todo:
+            doc_data["todo"] = todo
+        if attachments:
+            doc_data["attachments"] = [name[:200] for name in attachments[:20]]
         doc_ref.set(doc_data)
         logger.debug(f"Saved email event snapshot: {email_id}")
         return True

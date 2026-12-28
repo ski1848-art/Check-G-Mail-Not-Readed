@@ -67,3 +67,48 @@ def strip_quoted_reply(text: Optional[str]) -> Optional[str]:
         return text
     head = text[:cut].strip()
     return head if head else text
+
+
+# ─── AI 요약에 딸려 오는 '할 일' 줄 ───────────────────────────
+_TODO_LINE = re.compile(r'^[ \t•\-*]*(할 ?일|기한)[ \t*]*[:：][ \t*]*(.*)$')
+_NOTHING = re.compile(r'^(?:없음|없습니다|해당 ?없음|명시되지 않음|미정|-)?[.\s]*$')
+_NOT_A_TASK = re.compile(r'필요 ?시|인증 ?번호|인증 ?코드')  # AI에게 빼라고 해도 가끔 나오는, 할 일이 아닌 문구
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+TODO_MAX_CHARS = 80
+DUE_SEP = " — "
+
+
+def _numbers(text: str) -> set:
+    """글에 나온 숫자들. 1,200과 1200, 09와 9는 같은 숫자로 본다."""
+    return {int(n) for n in re.findall(r'\d+', re.sub(r'(?<=\d),(?=\d{3})', '', text or ''))}
+
+
+def split_todo(text: Optional[str], source: str):
+    """AI 답에서 '할 일:'·'기한:' 줄을 떼어 (요약, 할 일)로 나눈다.
+
+    AI가 지어낸 날짜·금액이 카드에 오르지 않도록, 메일 원문(source)에 없는 숫자가 든 할 일이나 기한은 버린다.
+    할 일이 없으면 None — 카드에는 줄 자체가 나오지 않는다.
+    """
+    if not isinstance(text, str):
+        return text, None
+    rest, found = [], {}
+    for line in text.splitlines():
+        m = _TODO_LINE.match(line)
+        if m:
+            found.setdefault("기한" if m.group(1) == "기한" else "할 일", m.group(2).strip(" *."))
+        else:
+            rest.append(line)
+    summary = "\n".join(rest).strip() or None
+    todo, due = (re.sub(r'\s+', ' ', found.get(k, "")).replace(DUE_SEP, ", ") for k in ("할 일", "기한"))
+    lowered = (source or "").lower()
+    known = _numbers(source) | {i for i, m in enumerate(_MONTHS, 1) if re.search(rf'\b{m}', lowered)}
+    if _NOTHING.match(todo) or _NOT_A_TASK.search(todo) or not _numbers(todo) <= known:
+        return summary, None
+    if len(todo) > TODO_MAX_CHARS:
+        todo = todo[:TODO_MAX_CHARS - 1] + "…"
+    # 숫자가 없는 기한("오늘 중", "금요일")은 메일에 그대로 적혀 있을 때만 믿는다
+    known_due = re.sub(r'까지$', '', due).strip()
+    if not _NOTHING.match(due) and len(due) <= 30 and known_due not in todo and (_numbers(due) <= known if _numbers(due) else due.lower() in lowered):
+        due = re.sub(r'^(20\d\d)(\d\d)(\d\d)(?!\d)', r'\1-\2-\3', due)  # 20261129 → 2026-11-29
+        todo += DUE_SEP + (due if due.endswith(("까지", "전", "중", "내")) else f"{due}까지")
+    return summary, todo

@@ -127,9 +127,10 @@ class LLMService:
         return self._call_llm(sp, up, max_tokens=512, use_cache=True)
 
     def summarize_email(self, event) -> tuple:
-        """이메일 요약만 수행 (알림 대상 경로용 경량 호출).
+        """이메일 요약과 할 일 한 줄을 만든다 (알림 대상 경로용 경량 호출).
 
-        Returns: (summary: Optional[str], usage: Optional[dict])
+        Returns: (text: Optional[str], usage: Optional[dict])
+        text 끝에는 '할 일:'·'기한:' 줄이 붙어 있다 — 호출자가 text_utils.split_todo로 나눈다.
         """
         sp = (
             "이메일을 한국어로 요약하세요.\n"
@@ -139,15 +140,17 @@ class LLMService:
             "- 꾸밈 기호 금지: **굵게**, __, 앞머리 #, ~취소선~ 등 마크다운 장식을 쓰지 말 것 (순수 텍스트만)\n"
             "- 핵심 정보(누가·무엇을·왜)만 간결하게, 최소 10자 이상\n"
             "## 형식 예시\n"
-            "• 첫번째 핵심 내용\n• 두번째 핵심 내용\n• 세번째 핵심 내용"
+            "• 첫번째 핵심 내용\n• 두번째 핵심 내용\n• 세번째 핵심 내용\n"
+            "할 일: 견적서 확인 후 회신\n기한: 3월 5일\n"
+            "## 할 일·기한 줄\n"
+            "- 요약 뒤에 '할 일:' 줄과 '기한:' 줄을 하나씩 붙일 것 (요약 3줄에는 포함하지 않음)\n"
+            "- 할 일: 이 메일을 받은 사람이 직접 해야 하는 행동 하나를 30자 이내로. 메일이 분명히 요청했거나, 하지 않으면 문제가 생기는 것만\n"
+            "- 단순 안내·광고·영수증·완료 통지이거나, 할 사람이 받은 사람인지 분명하지 않으면 '할 일: 없음'\n"
+            "- 읽어 보기만 하면 되는 일(내용 확인·검토), '필요시 ~하기', 인증번호 입력도 '할 일: 없음'\n"
+            "- 기한: 그 할 일의 마감으로 메일에 적힌 날짜·시각만 그대로. 계산하거나 추측하지 말고, 없으면 '기한: 없음'\n"
+            "- 마감 날짜는 '할 일:' 줄에 쓰지 말고 '기한:' 줄에만 쓸 것"
         )
-        sn = event.raw_data.get('snippet', '') if event.raw_data else ''
-        body = ''
-        if event.raw_data and event.raw_data.get('body_text'):
-            # 회신에 딸려온 이전 대화(인용)를 제거해 '이번 새 내용'만 요약 대상으로 삼는다.
-            # (옛 대화가 요약에 혼입되는 문제 방지 + 입력 토큰 절감)
-            cleaned = strip_quoted_reply(event.raw_data['body_text']) or ''
-            body = cleaned[:Config.LLM_SUMMARY_BODY_MAX_CHARS]
+        sn, body = self._summary_input(event)
         up = f"Subject: {event.subject or ''}\nSender: {event.sender}\n"
         if sn:
             up += f"Snippet: {sn}\n"
@@ -157,11 +160,26 @@ class LLMService:
         try:
             # 3줄 한국어(+영문 용어 혼합) 요약이 중간에 잘리지 않도록 출력 상한을 넉넉히 둔다.
             # 실제 출력은 3줄뿐이라 과금은 출력분만 발생(상한만 확대, 비용 영향 미미).
-            text, usage = self._call_llm_raw(sp, up, max_tokens=400, use_cache=False)
+            text, usage = self._call_llm_raw(sp, up, max_tokens=500, use_cache=False)
             return (text.strip() if text else None), usage
         except Exception as e:
             logger.warning(f"summarize_email failed: {e}")
         return None, None
+
+    @staticmethod
+    def _summary_input(event) -> tuple:
+        """요약에 넣는 (미리보기 글, 본문 앞부분)."""
+        raw = event.raw_data or {}
+        body = ''
+        if raw.get('body_text'):
+            # 회신에 딸려온 이전 대화(인용)를 제거해 '이번 새 내용'만 요약 대상으로 삼는다.
+            # (옛 대화가 요약에 혼입되는 문제 방지 + 입력 토큰 절감)
+            body = (strip_quoted_reply(raw['body_text']) or '')[:Config.LLM_SUMMARY_BODY_MAX_CHARS]
+        return raw.get('snippet', ''), body
+
+    def summary_source(self, event) -> str:
+        """AI가 요약할 때 본 글 전체 — 할 일의 날짜·금액이 메일에 실제로 있는지 대조하는 데 쓴다."""
+        return "\n".join([event.subject or '', *self._summary_input(event)])
 
     # ─── LLM 호출 오케스트레이션 ──────────────────────────────
 

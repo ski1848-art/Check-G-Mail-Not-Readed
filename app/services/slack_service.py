@@ -9,18 +9,22 @@ slack_service.py - Slack Bot 알림 전송 서비스
   ┌─────────────────────────────────┐
   │ 📧 [메일 제목]                    │  ← header
   │ 보낸사람: xxx / 수신: xxx          │  ← section
+  │ 첨부파일: 2개 — a.pdf  [첨부 받기]  │  ← section (첨부가 있을 때만)
+  │ 할 일: xxx — 12월 30일까지          │  ← section (할 일이 있을 때만)
   │ 📝 AI 핵심 요약                   │  ← section (optional)
   │ [Gmail 열기] [읽음 처리] [차단]     │  ← actions (interactive buttons)
   └─────────────────────────────────┘
 
 [인터랙티브 버튼]
   - Gmail 열기: URL 버튼 (Gmail 검색 링크)
+  - 첨부 받기: get_attachments → 첨부파일을 이 카드의 댓글로 올림 (봇에 files:write 권한이 있을 때만 보임)
   - 읽음 처리: mark_as_read_gmail → Gmail API로 UNREAD 라벨 제거
   - 이런 알림 차단: silent_forever → 학습 데이터 저장 (발신자+유형 패턴, 누른 본인에게만 적용)
 """
 from typing import List, Optional
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
@@ -63,6 +67,30 @@ def build_silence_confirm(sender: Optional[str], subject: Optional[str]) -> dict
         "confirm": {"type": "plain_text", "text": "차단"},
         "deny": {"type": "plain_text", "text": "취소"},
     }
+
+
+_RISKY_TODO = re.compile(r"비밀번호|링크|송금|이체|입금|계좌")
+
+
+def attachment_line(names: List[str]) -> str:
+    """'*첨부파일*: 2개 — 견적서.xlsx, 목록.pdf'. 이름은 3개까지, 긴 이름은 확장자를 남기고 줄인다."""
+    def cut(name: str) -> str:
+        if len(name) <= 40:
+            return name
+        stem, dot, ext = name.rpartition(".")
+        return f"{name[:30]}….{ext}" if dot and len(ext) <= 5 else name[:39] + "…"
+    shown = ", ".join(escape_mrkdwn(cut(n)) for n in names[:3])
+    more = f" 외 {len(names) - 3}개" if len(names) > 3 else ""
+    return f"*첨부파일*: {len(names)}개 — {shown}{more}"
+
+
+def todo_line(todo: str) -> str:
+    """'*할 일*: 수량을 정해 회신 — *12월 30일까지*'. 할 일은 AI가 메일에서 뽑은 글이라 특수문자를 막는다.
+    사칭 메일의 요구가 회사 알림의 지시처럼 보이지 않도록, 비밀번호·링크·돈이 걸린 일에는 주의를 붙인다."""
+    from app.utils.text_utils import DUE_SEP
+    what, sep, due = escape_mrkdwn(todo).replace("*", "").partition(DUE_SEP)
+    care = " (보낸 주소 먼저 확인)" if _RISKY_TODO.search(what) else ""
+    return f"*할 일*: {what}" + (f"{sep}*{due}*" if due else "") + care
 
 
 # 표준 마크다운 → Slack mrkdwn 정규화용 패턴
@@ -153,6 +181,22 @@ class SlackService:
         else:
             self.client = None
             logger.warning("SLACK_BOT_TOKEN is not set. Notifications will be skipped.")
+        self._file_scope = (0.0, False)  # (다시 확인할 시각, 파일 올리기 권한이 있는지)
+
+    def can_send_files(self) -> bool:
+        """봇에 파일 올리기 권한(files:write)이 있는지. 없으면 눌러도 안 되는 버튼을 보이지 않는다.
+        권한은 슬랙 설정에서 켜므로, 켠 뒤 배포 없이 버튼이 나오도록 10분마다 다시 본다."""
+        if not self.client:
+            return False
+        until, allowed = self._file_scope
+        if time.time() >= until:
+            try:
+                headers = {k.lower(): v for k, v in self.client.auth_test().headers.items()}
+                allowed = "files:write" in [s.strip() for s in str(headers.get("x-oauth-scopes", "")).split(",")]
+            except Exception as e:  # 확인하지 못하면 마지막으로 알던 값을 쓴다
+                logger.warning(f"Could not check Slack scopes: {e}")
+            self._file_scope = (time.time() + 600, allowed)
+        return allowed
 
     def send_notification(
         self,
@@ -391,6 +435,20 @@ class SlackService:
                 }
             },
         ]
+
+        if event.attachments:
+            section = {"type": "section", "text": {"type": "mrkdwn", "text": attachment_line(event.attachments)}}
+            if self.can_send_files():
+                section["accessory"] = {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "첨부 받기", "emoji": False},
+                    "value": json.dumps({"message_id": event.message_id, "owner": event.owner}, ensure_ascii=False),
+                    "action_id": "get_attachments",
+                }
+            blocks.append(section)
+
+        if analysis.todo:
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": todo_line(analysis.todo)}})
 
         # Add AI Summary if available
         if analysis.summary:

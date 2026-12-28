@@ -34,6 +34,7 @@ class GmailEvent(BaseModel):
     recipients: List[str] = Field(default_factory=list)
     owner: str = Field(..., description="Mailbox owner email (the user who received/sent)")
     event_type: str = Field(..., description="VIEW, RECEIVE, SEND etc.")
+    attachments: List[str] = Field(default_factory=list, description="첨부파일 이름 (본문에 박힌 그림 제외)")
     
     # Metadata for raw event
     raw_data: dict = Field(default_factory=dict, exclude=True)
@@ -46,6 +47,7 @@ class AnalysisResult(BaseModel):
     category: ImportanceCategory
     reason: str
     summary: Optional[str] = Field(None, description="AI-generated 3-line summary")
+    todo: Optional[str] = Field(None, description="받는 사람이 할 일 한 줄. 기한이 있으면 ' — 12월 30일까지'가 붙는다")
     source: AnalysisSource = AnalysisSource.RULE
     raw_data: Optional[dict] = Field(default_factory=dict)
     # 이 분류에 사용된 LLM 토큰 사용량(비용 추적용). 병렬 처리 시 공유 상태 대신

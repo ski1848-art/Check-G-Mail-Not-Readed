@@ -33,6 +33,7 @@ from app.config import Config
 from app.core import business_mail
 from app.services.llm_service import LLMService
 from app.utils.logger import get_logger
+from app.utils.text_utils import split_todo
 
 from app.services.settings_store import SettingsStore
 
@@ -73,11 +74,17 @@ class Classifier:
 
     def notify_with_summary(self, event: GmailEvent, reason: str) -> AnalysisResult:
         """AI 판단 없이 알림으로 정하고 요약만 만든다 (규칙으로 알림이 정해진 메일용)."""
-        summary, usage = self.llm_service.summarize_email(event)
+        summary, todo, usage = self._summarize(event)
         return AnalysisResult(
             score=1.0, category=ImportanceCategory.NOTIFY, reason=reason,
-            summary=self._validate_summary(summary), source=AnalysisSource.RULE, llm_usage=usage,
+            summary=summary, todo=todo, source=AnalysisSource.RULE, llm_usage=usage,
         )
+
+    def _summarize(self, event: GmailEvent) -> tuple:
+        """Returns: (요약, 할 일 한 줄, usage). 요약이나 할 일이 없으면 각각 None."""
+        text, usage = self.llm_service.summarize_email(event)
+        summary, todo = split_todo(text, self.llm_service.summary_source(event))
+        return self._validate_summary(summary), todo, usage
 
     def classify(self, event: GmailEvent, muted_patterns: Optional[Dict[str, Any]] = None) -> AnalysisResult:
         """
@@ -119,10 +126,9 @@ class Classifier:
         # SILENT(무시할) 메일은 본문을 읽지 않아 비용을 절감한다.
         if final_result.category == ImportanceCategory.NOTIFY:
             logger.info(f"[{event.message_id}] NOTIFY → calling summarize_email (with body)...")
-            summary, usage = self.llm_service.summarize_email(event)
-            validated = self._validate_summary(summary)
-            if validated:
-                final_result.summary = validated
+            summary, final_result.todo, usage = self._summarize(event)
+            if summary:
+                final_result.summary = summary
             final_result.llm_usage = self.llm_service._merge_usage(final_result.llm_usage, usage)
 
         logger.info(f"[{event.message_id}] Classified by LLM: {final_result.category} (Score: {final_result.score})")
