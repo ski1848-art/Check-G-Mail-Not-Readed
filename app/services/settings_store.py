@@ -90,6 +90,7 @@ class SettingsStore:
     def _init_store(self):
         self._usage_lock = threading.Lock()
         self._catching_up = threading.Lock()
+        self._attempts = 0     # 밀린 사용량을 적어 본 횟수
         self._unsaved = {}     # {번호: (날짜, {항목: 양})} 적었다고 확인하지 못한 사용량
         self._late = set()     # 그중 적는 데 실패해 다시 적어야 하는 번호
         self._alerted = set()  # {(날짜, 항목)} 보냈다고 적지 못했을 수도 있는 비용 알림
@@ -304,7 +305,7 @@ class SettingsStore:
                 "calls": calls, "cost_usd": cost_usd, "input_tokens": input_tokens, "output_tokens": output_tokens})
         return self._save_usage(key)
 
-    def _save_usage(self, key: str) -> bool:
+    def _save_usage(self, key: str, patience: Dict[str, Any] = USAGE_COMMIT) -> bool:
         """
         기억해 둔 사용량 하나를 적는다. 저장은 됐는데 응답만 늦으면 실패로 보여 다시 보내게 되므로,
         번호 문서를 함께 만들어 같은 사용량이 두 번 더해지지 않게 한다.
@@ -322,7 +323,7 @@ class SettingsStore:
                 batch.set(self.db.collection(collection).document(period), {
                     **{field: firestore.Increment(n) for field, n in amount.items()}, "updated_at": now.isoformat(),
                 }, merge=True)
-            batch.commit(**USAGE_COMMIT)
+            batch.commit(**patience)
         except gexc.AlreadyExists:
             logger.info("Usage was already saved by an earlier attempt")
         except Exception as e:
@@ -339,14 +340,14 @@ class SettingsStore:
         """적는 데 실패했던 사용량을 다시 적는다. 남은 것이 없으면 True."""
         if not self._late:
             return True
-        if not self._catching_up.acquire(timeout=2):  # 다른 메일이 적어 보는 중 — 저장소가 멈췄을 때 모두가 줄 서서 기다리지 않게
-            return False
-        try:
-            with self._usage_lock:
-                late = list(self._late)
-            return all(self._save_usage(key) for key in late)
-        finally:
-            self._catching_up.release()
+        attempt = self._attempts
+        with self._catching_up:
+            if self._attempts == attempt:  # 기다리는 동안 다른 메일이 적어 봤으면 그 결과를 쓴다 (모두가 차례로 10초씩 기다리지 않게)
+                self._attempts += 1
+                with self._usage_lock:
+                    late = list(self._late)
+                all(self._save_usage(key, QUICK) for key in late)  # 하나라도 안 되면 나머지는 다음에
+        return not self._late
     
     def check_daily_limit_exceeded(self, status: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         """

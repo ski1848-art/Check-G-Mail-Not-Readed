@@ -45,6 +45,10 @@ GIVE_UP_DAYS = 7                # 처음 실패한 뒤 이만큼 계속 못 보�
 MERGE_MINUTES = 10              # 메일함 여러 곳에 온 같은 소식을 한 줄로 합치는 간격
 
 
+class StorageStuck(Exception):
+    """'보내는 중' 표시를 저장하지 못함. 한 사람에 1분씩 기다리다 배치 제한 시간(9분)을 넘기지 않게 나머지는 다음 배치로 미룬다."""
+
+
 def last_bundle_time(now: Optional[datetime] = None) -> datetime:
     """가장 최근에 지난 '모아 보내는 시각'(UTC). 이보다 먼저 온 메일이 보낼 차례다."""
     kst = (now or datetime.now(timezone.utc)).astimezone(KST)
@@ -129,13 +133,19 @@ class BundleService:
         for (target_id, target_type), refs in people.items():
             try:  # 한 사람의 문제로 다른 사람 묶음이 막히지 않게
                 sent += self._send_to(NotificationTarget(target_id=target_id, target_type=target_type), refs, now)
+            except StorageStuck:
+                logger.error("Cannot save anything now, the remaining bundles wait for the next batch")
+                break
             except Exception as e:
                 logger.error(f"Bundle failed for {target_id}, will retry next batch: {e}")
         return sent
 
     def _send_to(self, target: NotificationTarget, refs: list, now: datetime) -> int:
         from app.services.learning_store import get_user_decision, get_user_preferences
-        if not self.state_store.claim(LEASE_KEY, target.target_id):
+        claimed = self.state_store.claim(LEASE_KEY, target.target_id)
+        if claimed is None:
+            raise StorageStuck()
+        if not claimed:
             return 0  # 다른 배치가 이 사람 것을 보내는 중
         items: List[Dict[str, Any]] = []
         sent = 0

@@ -14,6 +14,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 import re
 import unicodedata
+from google.api_core.exceptions import AlreadyExists, FailedPrecondition
 from typing import Optional, Dict, Any, Tuple, List
 from app.config import Config
 from app.core.business_mail import NOTIFY, UNKNOWN_REVIEW, app_review_kind, is_ad_labeled
@@ -597,6 +598,12 @@ def _storable(value: Any) -> Any:
     return [_storable(v) for v in value] if isinstance(value, list) else value
 
 
+def _forget(email_id: str, data: Dict[str, Any]) -> None:
+    """적은 판단만 기억에서 뺀다. 적는 사이에 다른 쪽이 새로 기억시킨 판단은 그대로 둔다."""
+    if _unsaved_events.get(email_id) is data:
+        _unsaved_events.pop(email_id, None)
+
+
 def _same_or_newer(saved: Dict[str, Any], remembered: Dict[str, Any]) -> bool:
     """저장된 기록이 기억한 판단과 같거나 더 나중 것인지. 다시 판단한 메일은 예전 기록이 그대로 남아 있을 수 있다."""
     def utc(t: datetime) -> datetime:
@@ -696,7 +703,7 @@ def save_email_event_snapshot(
             _unsaved_events.pop(next(iter(_unsaved_events)), None)
         _unsaved_events[email_id] = doc_data
         doc_ref.set(doc_data, **QUICK)
-        _unsaved_events.pop(email_id, None)
+        _forget(email_id, doc_data)
         logger.debug(f"Saved email event snapshot: {email_id}")
         return True
     except Exception as e:
@@ -748,12 +755,19 @@ def get_email_event(email_id: str) -> Optional[Dict[str, Any]]:
         if not remembered:
             return saved
         if saved and (_same_or_newer(saved, remembered) or saved.get("manually_triggered") or saved.get("manually_blocked")):
-            _unsaved_events.pop(email_id, None)  # 그 사이에 적혔거나 관리자가 직접 정했다
+            _forget(email_id, remembered)  # 그 사이에 적혔거나 관리자가 직접 정했다
             return saved
         # 판단은 했는데 적지 못한 메일 → 다시 적어 보고, 안 되면 기억한 것을 쓴다
         try:
-            (doc_ref.set if saved else doc_ref.create)(remembered, **QUICK)
-            _unsaved_events.pop(email_id, None)
+            if saved:  # 읽은 뒤 바뀌지 않았을 때만 통째로 바꾼다 (그 사이 관리자가 누른 차단을 덮지 않게)
+                from google.cloud.firestore import DELETE_FIELD
+                doc_ref.update({**{k: DELETE_FIELD for k in saved if k not in remembered}, **remembered},
+                               option=db.write_option(last_update_time=doc.update_time), **QUICK)
+            else:
+                doc_ref.create(remembered, **QUICK)
+            _forget(email_id, remembered)
+        except (AlreadyExists, FailedPrecondition):
+            return get_email_event(email_id)  # 그 사이에 바뀌었다 → 다시 읽어서 정한다
         except Exception as e:
             logger.warning(f"Email event {email_id[:30]} is still only in memory: {e}")
         return dict(remembered)

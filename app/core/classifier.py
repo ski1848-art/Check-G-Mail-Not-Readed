@@ -58,8 +58,17 @@ class Classifier:
             "spam_keywords": dynamic_settings.get("spam_keywords", spam_config.get("spam_keywords", [])),
             "urgent_keywords": dynamic_settings.get("urgent_keywords", spam_config.get("urgent_keywords", [])),
             "noreply_patterns": dynamic_settings.get("noreply_patterns", spam_config.get("noreply_patterns", [])),
-            "score_threshold_notify": float(dynamic_settings.get("score_threshold_notify", Config.SCORE_THRESHOLD_NOTIFY))  # 잘못된 값이면 AI를 부르기 전에 멈춘다
+            "score_threshold_notify": self._threshold(dynamic_settings.get("score_threshold_notify", Config.SCORE_THRESHOLD_NOTIFY))
         }
+
+    @staticmethod
+    def _threshold(value) -> float:
+        """잘못 저장된 기준값 때문에 AI 비용만 쓰고 실패하거나, 인증번호처럼 AI가 필요 없는 알림까지 멈추지 않게 한다."""
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            logger.error(f"Invalid score_threshold_notify {value!r}, using the default")
+            return float(Config.SCORE_THRESHOLD_NOTIFY)
 
     def _validate_summary(self, summary: Optional[str]) -> Optional[str]:
         """요약 품질 검증: None, 빈 문자열, 공백만, 10자 미만 → None"""

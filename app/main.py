@@ -126,7 +126,7 @@ def run_batch():
     auth_err = _check_internal_auth()
     if auth_err:
         return auth_err
-    settings, status, user_emails = None, {}, []
+    settings, status, user_emails, usage_unknown = None, {}, [], False
     try:
         logger.info("Starting batch processing...")
 
@@ -137,8 +137,8 @@ def run_batch():
         if status.get("unknown"):  # 실제 한도·일시 중지 여부를 모르는 채로 진행하지 않는다
             raise BatchStoppedError("저장소에 연결하지 못했습니다")
         enabled, reason = settings.is_system_enabled(status)
-        if reason == USAGE_UNKNOWN:  # 한도 초과가 아니라 저장소 고장. 이미 쌓인 묶음은 AI 비용 없이 보낼 수 있다
-            _send_due_bundles()
+        usage_unknown = reason == USAGE_UNKNOWN
+        if usage_unknown:  # 한도 초과가 아니라 저장소 고장
             raise BatchStoppedError(reason)
         
         if not enabled:
@@ -253,7 +253,8 @@ def run_batch():
     except Exception as e:
         logger.error(f"Batch failed: {e}", exc_info=True)
         ops_monitor.on_failure(settings, status, e)
-        if user_emails:  # 켜져 있고 받는 사람도 확인됐는데 메일함만 못 읽는 날에도 이미 쌓인 묶음은 보낸다
+        # 켜져 있는데 메일함이나 사용량만 못 읽는 날에도 이미 쌓인 묶음은 보낸다 (AI 비용 없음). 저장이 막혀 있으면 오래 걸리므로 운영자 안내가 먼저다
+        if user_emails or usage_unknown:
             _send_due_bundles()
         return jsonify({"status": "error", "message": str(e)}), 500
 

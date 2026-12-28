@@ -767,13 +767,27 @@ def test_night_mail_waiting_in_the_queue_goes_out_even_over_the_limit(batch, mon
     assert batch.run().json["status"] == "skipped" and len(batch.slack.messages) == 1
 
 
+def test_stuck_storage_is_tried_once_not_once_per_person(world):
+    """저장이 막힌 아침에 사람마다 1분씩 기다리면 배치가 제한 시간을 넘긴다. 다시 되면 모두 한 통씩 받는다."""
+    world.users, world.at = [f"U{i}" for i in range(12)], kst(26, 3)
+    world.main.process_single_event(_event(at=kst(26, 2, 58)))
+    real, tried = world.store.claim, []
+    world.store.claim = lambda mid, uid: tried.append(uid)  # None = 저장하지 못함
+    assert world.bundles.send_due(kst(26, 9, 30)) == 0 and len(tried) == 1 and world.slack.messages == []
+    world.store.claim = real
+    assert world.bundles.send_due(kst(26, 9, 35)) == 12 and len(world.slack.messages) == 12
+
+
 def test_morning_bundle_goes_out_even_if_usage_is_unreadable(batch, monkeypatch):
     batch.users, batch.at = ["U1"], kst(26, 1)
     batch.events = [_event(at=kst(26, 1))]
     batch.run()
     batch.at = kst(26, 9, 30)
     monkeypatch.setattr(ss.SettingsStore, "is_system_enabled", lambda self, status=None: (False, ss.USAGE_UNKNOWN))
+    order = []
+    monkeypatch.setattr(batch.ops, "on_failure", lambda *a: order.append(len(batch.slack.messages)))
     assert batch.run().status_code == 500 and len(batch.slack.messages) == 1
+    assert order == [0], "묶음이 오래 걸려도 운영자 안내가 먼저 간다"
 
 
 def test_night_mail_waiting_in_the_queue_goes_out_even_when_no_mailbox_can_be_read(batch, monkeypatch):
@@ -934,13 +948,30 @@ def test_one_failure_while_over_the_limit_is_not_told_as_an_outage(ops):
     """한도 초과로 건너뛰는 동안에는 마지막 정상 시각이 오래된 것이 당연하다. 한 번 못 읽었다고 '저장소 문제'라고 알리면 틀린 안내다."""
     m, slack, st = ops
     status = {"enabled": True, "last_batch_at": kst(26, 13, 55).astimezone(UTC).isoformat()}
-    m.on_skip(st, status, "일일 호출 한도 초과 (100/100)")
+    for m.at in (kst(26, 14), kst(26, 17, 55)):
+        m.on_skip(st, status, "일일 호출 한도 초과 (100/100)")
+    fresh = ops_mod.OpsMonitor(state_mod.FirestoreStateStore(), slack)  # 그 사이 새로 켜진 서버
     m.at = kst(26, 18)
-    m.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
+    for server in (m, fresh):
+        server.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
     assert len(slack.ops) == 1 and "한도 초과" in slack.ops[0][1]
-    for _ in range(2):
-        m.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
+    for m.at in (kst(26, 18, 5), kst(26, 18, 10)):
+        fresh.on_failure(st, status, ops_mod.BatchStoppedError("AI 사용량을 읽지 못하고 있습니다"))
     assert len(slack.ops) == 2, "이어지면 알린다"
+
+
+def test_server_that_once_skipped_does_not_cry_wolf_while_another_works(ops):
+    """한도 정지를 겪은 서버가 그 뒤 가끔 실패해도, 다른 서버가 5분 전에 정상 처리했으면 알리지 않는다. 정말 멈추면 15분에 알린다."""
+    m, slack, st = ops
+    m.on_skip(st, {"enabled": True, **_status(kst(26, 13, 55))}, "일일 호출 한도 초과 (100/100)")
+    assert len(slack.ops) == 1
+    for hour in (15, 16, 17, 18):
+        m.at = kst(26, hour)
+        m.on_failure(st, _status(kst(26, hour - 1, 55)), ValueError("x"))
+    assert len(slack.ops) == 1
+    m.at = kst(26, 18, 10)
+    m.on_failure(st, _status(kst(26, 17, 55)), ValueError("x"))
+    assert len(slack.ops) == 2 and "15분 전" in slack.ops[1][1]
 
 
 def test_failed_notice_is_tried_again(ops):

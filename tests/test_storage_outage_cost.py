@@ -283,6 +283,74 @@ def test_what_the_admin_did_wins_over_the_remembered_judgment(outage, flag):
     assert ls.get_email_event("<m@x>")[flag] and not ls._unsaved_events
 
 
+def test_admin_block_during_the_late_save_is_kept(outage, monkeypatch):
+    """옛 기록을 읽은 뒤 새 판단으로 바꿔 적기 직전에 관리자가 차단했다면, 차단이 남아야 한다."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    ref = outage.db.collection(ls.COLLECTION_EMAIL_EVENTS).document(ls.email_event_doc_id("<m@x>"))
+    ref.set({"final_category": "silent", "muted_only": True, "created_at": now - timedelta(hours=1)})
+    ls._unsaved_events["<m@x>"] = {"final_category": "notify", "created_at": now.replace(tzinfo=None)}
+    real, pressed = outage.db.write_option, []
+
+    def admin_presses_first(last_update_time):
+        if not pressed:
+            pressed.append(ref.update({"manually_blocked": True}))
+        return real(last_update_time)
+    monkeypatch.setattr(outage.db, "write_option", admin_presses_first)
+    assert ls.get_email_event("<m@x>")["manually_blocked"] and ref.get().to_dict()["final_category"] == "silent"
+    assert not ls._unsaved_events
+    ref.set({"final_category": "silent", "muted_only": True, "created_at": now - timedelta(hours=1)})
+    ls._unsaved_events["<m@x>"] = {"final_category": "notify", "created_at": now.replace(tzinfo=None)}
+    assert ls.get_email_event("<m@x>")["final_category"] == "notify"
+    assert "muted_only" not in ref.get().to_dict() and not ls._unsaved_events, "옛 기록의 표시가 섞여 남지 않는다"
+
+
+def test_newer_judgment_remembered_meanwhile_is_kept(outage):
+    older, newer = {"final_category": "silent"}, {"final_category": "notify"}
+    ls._unsaved_events["<m@x>"] = newer
+    ls._forget("<m@x>", older)
+    assert ls._unsaved_events["<m@x>"] is newer
+    ls._forget("<m@x>", newer)
+    assert not ls._unsaved_events
+
+
+def test_mails_wait_for_a_short_catch_up_instead_of_being_held(outage, monkeypatch):
+    """한 메일의 비용 저장이 잠깐 실패했다고 다른 메일들이 5분 뒤로 밀리면 안 된다. 계속 안 되면 줄 서서 기다리지도 않는다."""
+    import time
+    st, real, tries = outage.st, outage.st._save_usage, []
+    outage.db.failing = {("create", "usage_writes")}
+    assert not st.increment_daily_usage(1, 0.0033, 1800, 240)
+
+    def slow(key, *a):
+        tries.append(key)
+        time.sleep(0.2)
+        return real(key, *a)
+    monkeypatch.setattr(st, "_save_usage", slow)
+
+    def together(n=12):
+        out = []
+        ts = [threading.Thread(target=lambda: out.append(st._save_late_usage())) for _ in range(n)]
+        t0 = time.time()
+        [t.start() for t in ts], [t.join() for t in ts]
+        return out, time.time() - t0
+    results, took = together()
+    assert results == [False] * 12 and took < 1 and len(tries) <= 3
+    outage.db.failing = set()
+    results, took = together()
+    assert results == [True] * 12 and took < 1 and outage.st.get_daily_usage()["calls"] == 1
+
+
+@pytest.mark.parametrize("bad", [None, "", "높음"])
+def test_broken_threshold_falls_back_instead_of_stopping_every_mail(monkeypatch, bad):
+    from app.config import Config
+    from app.core.classifier import Classifier
+    c = Classifier()
+    monkeypatch.setattr(c.settings_store, "get_all_settings", lambda: {"score_threshold_notify": bad})
+    assert c._get_filter_config()["score_threshold_notify"] == Config.SCORE_THRESHOLD_NOTIFY
+    monkeypatch.setattr(c.settings_store, "get_all_settings", lambda: {"score_threshold_notify": "0.7"})
+    assert c._get_filter_config()["score_threshold_notify"] == 0.7
+
+
 def test_unreadable_limits_in_the_middle_hold_the_mail(outage, monkeypatch):
     """배치 도중 상태를 못 읽으면, 관리자가 낮춰 둔 한도나 일시 중지를 모른 채 기본 한도로 계속하지 않는다."""
     outage.limit(daily_limit_calls=1)
