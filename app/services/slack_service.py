@@ -73,16 +73,32 @@ _RISKY_TODO = re.compile(r"비밀번호|링크|송금|이체|입금|계좌|납�
                          r"|[a-z0-9-]+\.(?:com|net|org|kr|jp|cn|io|me|ly|link|shop|xyz|top)(?![a-z0-9])", re.IGNORECASE)
 
 
+ATTACHMENT_NAMES_WIDTH = 345  # [첨부 받기] 버튼 왼쪽 칸(약 480px)에서 '첨부파일: 00개 — '를 뺀 한 줄의 폭
+
+
+def _width(text: str) -> float:
+    """슬랙 PC 화면에서 차지하는 대략의 폭(px). 한글은 영어 소문자의 두 배에 가까워 글자 수로는 한 줄인지 알 수 없다."""
+    return sum(13 if ch >= "\u1100" and ch != "…" else 11 if ch.isupper() or ch in "mw…" else 8.7 if ch.isalnum() else 6 for ch in text)
+
+
 def attachment_line(names: List[str]) -> str:
-    """'*첨부파일*: 2개 — 견적서.xlsx, 목록.pdf'. 이름은 3개까지, 긴 이름은 확장자를 남기고 줄인다."""
-    def cut(name: str) -> str:
-        if len(name) <= 40:
+    """'*첨부파일*: 2개 — 견적서.xlsx, 목록.pdf'. 한 줄에 들어가는 만큼만 적는다. 긴 이름은 확장자를 남기고 줄인다."""
+    def cut(name: str, room: float) -> str:
+        if _width(name) <= room:
             return name
         stem, dot, ext = name.rpartition(".")
-        return f"{name[:30]}….{ext}" if dot and len(ext) <= 5 else name[:39] + "…"
-    shown = ", ".join(escape_mrkdwn(cut(n)) for n in names[:3])
-    more = f" 외 {len(names) - 3}개" if len(names) > 3 else ""
-    return f"*첨부파일*: {len(names)}개 — {shown}{more}"
+        end = f"….{ext}" if dot and len(ext) <= 5 else "…"
+        while name and _width(name + end) > room:
+            name = name[:-1]
+        return name.rstrip(" _-.") + end
+
+    more = lambda shown: f" 외 {len(names) - shown}개" if len(names) > shown else ""
+    text = cut(names[0], ATTACHMENT_NAMES_WIDTH - _width(more(1)))
+    shown = 1
+    while shown < len(names) and _width(f"{text}, {names[shown]}{more(shown + 1)}") <= ATTACHMENT_NAMES_WIDTH:
+        text += f", {names[shown]}"
+        shown += 1
+    return f"*첨부파일*: {len(names)}개 — {escape_mrkdwn(text)}{more(shown)}"
 
 
 def todo_line(todo: str) -> str:

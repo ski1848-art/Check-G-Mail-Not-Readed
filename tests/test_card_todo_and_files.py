@@ -186,8 +186,22 @@ def test_addresses_in_new_lines_do_not_become_links():
 
 def test_attachment_line_limits():
     line = attachment_line(["가" * 200 + ".xlsx", "b.pdf", "c.pdf", "d.pdf", "e.pdf"])
-    assert line.startswith("*첨부파일*: 5개 — 가") and "….xlsx, b.pdf, c.pdf 외 2개" in line and len(line) < 100
+    assert line.startswith("*첨부파일*: 5개 — 가") and line.endswith("….xlsx 외 4개") and len(line) < 50
+    assert attachment_line(["견적서.xlsx", "목록.pdf"]) == "*첨부파일*: 2개 — 견적서.xlsx, 목록.pdf"
+    assert attachment_line(["견적서.xlsx", "가" * 30 + ".pdf", "c.pdf"]) == "*첨부파일*: 3개 — 견적서.xlsx 외 2개"
     assert len(attachment_line(["<" * 200] * 20)) < 3000  # Slack 한 칸 한도
+
+
+@pytest.mark.parametrize("name", [
+    "가나다_가나다라마_가나다라마_가나다_가나다_가나다_가나-2 (1).pdf",  # 버튼에 밀려 두 줄이 되던 이름 (2026-12-28 사용자 지적)
+    "가" * 80, "W" * 80 + ".docx", "invoice_statement_for_the_month_of_december_2026.pdf", "20261228" * 9 + ".xlsx", "<&>" * 40 + ".zip"])
+@pytest.mark.parametrize("others", [0, 1, 25])
+def test_attachment_names_stay_on_one_line(name, others):
+    from app.services.slack_service import ATTACHMENT_NAMES_WIDTH, _width
+    names = attachment_line([name] + ["첨부.pdf"] * others).partition(" — ")[2]
+    shown = names.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    assert _width(shown) <= ATTACHMENT_NAMES_WIDTH and "…" in shown
+    assert name.rpartition(".")[1] == "" or f".{name.rpartition('.')[2]}" in shown, "종류를 알 수 있게 확장자는 남긴다"
 
 
 # ── 파일 권한 확인 ──────────────────────────────────
