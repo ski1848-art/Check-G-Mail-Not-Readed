@@ -77,19 +77,22 @@ _NOT_A_TASK = re.compile(r'(?:^|후 |고 |, )필요 ?시|인증 ?번호|인증 ?
 # 자동이체되는 요금을 직접 내면 두 번 내게 된다 — 그런 메일에서는 '결제·납부하기'를 싣지 않는다 (결제 수단 변경 등은 그대로)
 _PAY = re.compile(r'(?:결제|납부|입금|이체|송금)(?! ?(?:수단|정보|방법|카드|취소|내역))')
 _AUTO_PAY = re.compile(r'자동 ?(?:이체|납부|결제|출금)|출금 ?(?:예정|일)|CMS')
+# 이미 실패한 자동이체는 직접 내야 한다. '실패 시 연체료' 같은 안내 문구는 실패로 보지 않는다
+_AUTO_PAY_FAILED = re.compile(r'(?:이체|납부|결제|출금).{0,20}(?:실패(?:했|하였|되었|됐|로|함)|(?:되지|하지) ?(?:않았|못했))')
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 TODO_MAX_CHARS = 80
 DUE_SEP = " — "
 
 
 def _numbers(text: str) -> set:
-    """글에 나온 숫자들. 1,200과 1200, 09와 9는 같은 숫자로 본다."""
-    return {int(n) for n in re.findall(r'\d{1,18}', re.sub(r'(?<=\d),(?=\d{3})', '', text or ''))}  # 수천 자리 숫자는 int()가 오류를 낸다
+    """글에 나온 숫자들. 1,200과 1200, 09와 9는 같은 숫자로 본다. (글자로 비교한다 — 수천 자리 숫자는 int()가 오류를 낸다)"""
+    return {n.lstrip('0') or '0' for n in re.findall(r'\d+', re.sub(r'(?<=\d),(?=\d{3})', '', text or ''))}
 
 
 # 할 일 문장 안에 섞여 나온 기한 ("12월 9일까지 제출") — 떼어 내 기한으로 다룬다
 _DUE_IN_TODO = re.compile(r'(?:20\d\d(?:년 ?|[.\-/] ?))?\d{1,2}(?:월 ?|[.\-/] ?)\d{1,2}일?(?: ?\([^)]{1,3}\))?(?: ?\d{1,2}시(?: ?\d{1,2}분)?)? ?(?:까지|이전|전|안|이내|내)에?(?=\s|$) ?')
-_DUE_AFTER = r'.{0,20}?(?:까지|이내|안에|내에|전에|이전|종료|만료|만기|마감|まで|締|〆)'
+_TIME = re.compile(r' ?(?:오전|오후|낮|밤)? ?\d{1,2} ?(?:시|:\d).*$')
+_DUE_AFTER = r'(?:(?!부터|~).){0,20}?(?:까지|이내|안에|내에|전에|이전|종료|만료|만기|마감|まで|締|〆)'
 _DUE_BEFORE = r'(?:까지 ?\(|마감|기한|만료|종료|만기|期限|締切|\bby\b|\bbefore\b|\buntil\b|\bdue\b|deadline|\bexpir\w*|\bends?\b).{0,25}?'
 
 
@@ -103,13 +106,17 @@ def _real_deadline(due: str, source: str) -> Optional[str]:
 
     nums = [int(n) for n in re.findall(r'\d+', due)]
     if len(nums) > 1 and nums[0] > 1900:
+        if not re.search(rf'(?<!\d){nums[0]}(?!\d)', flat):
+            due = re.sub(r'^\d+(?:년 ?|[.\-/] ?)', '', due)  # AI가 붙인 연도
         nums = nums[1:]
     if len(nums) == 1 or not 1 <= nums[0] <= 12:
         return due if near(rf'(?<!\d)0?{nums[0]}(?!\d)') else None
     # 월과 일이 붙어 있어야 한다: 12월 9일·12/9·December 9·9th December
     month, day, name = nums[0], nums[1], _MONTHS[nums[0] - 1] + '[a-z]*'
-    if near(rf'(?:(?<!\d)0?{month} ?[월月./-] ?0?{day}(?!\d)|{name}\.? ?0?{day}(?!\d)|(?<!\d)0?{day}(?:st|nd|rd|th)? (?:of )?{name})'):
-        return due
+    date = rf'(?:(?<!\d)0?{month} ?[월月./-] ?0?{day}(?!\d)|{name}[. -]{{0,2}}0?{day}(?!\d)|(?<!\d)0?{day}(?:st|nd|rd|th)?[ -](?:of )?{name})'
+    if near(date):
+        # 시각은 메일의 그 날짜 바로 뒤에 적혀 있을 때만 믿고, 아니면 날짜만 남긴다
+        return due if len(nums) < 3 or re.search(rf'{date}\D{{0,12}}0?{nums[2]}(?!\d)', flat) else _TIME.sub('', due)
     # 메일에 달 없이 '10일까지'만 있으면 AI가 붙인 달은 빼고 적힌 대로 쓴다
     return f"{day}일" if near(rf'(?<![월月./\-\d])(?<![월月] )0?{day}[일日]') else None
 
@@ -137,11 +144,10 @@ def split_todo(text: Optional[str], source: str):
         todo, due = (todo[:inside.start()] + todo[inside.end():]).strip(), re.sub(r'에$', '', inside.group().strip())
     due = re.sub(r'^(20\d\d)(\d\d)(\d\d)(?!\d)', r'\1-\2-\3', due)
     lowered = source.lower()
-    known = _numbers(source) | {i for i, m in enumerate(_MONTHS, 1) if re.search(rf'\b{m}', lowered)}
+    known = _numbers(source) | {str(i) for i, m in enumerate(_MONTHS, 1) if re.search(rf'\b{m}', lowered)}
     # AI가 직접 센 개수("21개 주문")는 메일에 없는 숫자라 개수만 뺀다
-    todo = re.sub(r' ?(\d+) ?(?:개|건|가지|곳)(?:(?=[에을를은는이가])|의?(?= |$))', lambda m: m.group() if int(m.group(1)) in known else '', todo).strip()
-    due = re.sub(r'^20\d\d(?:년 ?|[.\-/] ?)', lambda m: m.group() if int(m.group()[:4]) in known else '', due)  # AI가 붙인 연도
-    if _PAY.search(todo) and _AUTO_PAY.search(source):
+    todo = re.sub(r' ?(\d+) ?(?:개|건|가지|곳)(?:(?=[에을를은는이가])|의?(?= |$))', lambda m: m.group() if _numbers(m.group(1)) <= known else '', todo).strip()
+    if _PAY.search(todo) and _AUTO_PAY.search(source) and not _AUTO_PAY_FAILED.search(source):
         return summary, None
     if _NOTHING.match(todo) or _NOT_A_TASK.search(todo) or not _numbers(todo) <= known:
         return summary, None
@@ -151,7 +157,7 @@ def split_todo(text: Optional[str], source: str):
         return summary, todo
     # 숫자가 없는 기한("오늘 중", "금요일")은 메일에 그대로 적혀 있을 때만 믿는다
     if _numbers(due):
-        due = _real_deadline(due, source) if _numbers(due) <= known else None
+        due = _real_deadline(due, source)
     elif due.lower() not in lowered:
         due = None
     if due:

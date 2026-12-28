@@ -71,6 +71,12 @@ def test_due_date_rules(due, source, shown):
     ("2024년 12월 28일", "입금예정일 : (선입금, 12/28이내)", "회신 — 12월 28일까지"),                # AI가 붙인 연도는 뺀다
     ("12월 24일", "목요일 까지 (24일) 발행 부탁드립니다. 12월분", "회신 — 24일까지"),
     ("2027년 1월 31일", "2027年1月31日までに", "회신 — 2027년 1월 31일까지"),
+    ("12월 30일", "Please reply by 30-Dec-2026", "회신 — 12월 30일까지"),
+    ("12월 30일 18시", "18개 항목을 12월 30일까지 확인 부탁드립니다", "회신 — 12월 30일까지"),        # 메일에 없는 시각은 뺀다
+    ("12월 8일 23시 59분", "입금마감일 2026년 12월 08일 23시 59분", "회신 — 12월 8일 23시 59분까지"),
+    ("2026/12/15 23:59:59", "입금기한 2026/12/15 23:59:59", "회신 — 2026/12/15 23:59:59까지"),
+    ("12월 1일", "행사는 12월 1일부터 12월 5일까지입니다", "회신"),                               # 시작하는 날
+    ("12월 5일", "행사는 12월 1일부터 12월 5일까지입니다", "회신 — 12월 5일까지"),
 ])
 def test_only_real_deadlines_become_due(due, source, shown):
     """실제 메일 채점에서 나온 잘못: 마감이 아닌 날짜를 기한으로 붙였다."""
@@ -87,6 +93,8 @@ def test_auto_debited_bills_never_say_pay():
     assert split_todo(pay, "출금예정일 2026-12-15, CMS 자동납부")[1] is None
     assert split_todo(pay, "12월 30일까지 결제 부탁드립니다")[1] == "청구서 확인 후 기한 내 결제"
     assert split_todo("할 일: 결제 수단 변경\n기한: 없음", "자동 결제에 실패했습니다")[1] == "결제 수단 변경"
+    assert split_todo(pay, "자동이체가 실패했습니다. 미납 요금을 결제해 주세요")[1] == "청구서 확인 후 기한 내 결제"
+    assert split_todo(pay, "출금일에 자동이체됩니다. 자동이체 실패 시 연체료가 붙습니다. 전월미납요금 0")[1] is None
 
 
 def test_counts_made_by_ai_are_removed_but_the_task_stays():
@@ -99,6 +107,7 @@ def test_counts_made_by_ai_are_removed_but_the_task_stays():
 def test_huge_number_in_the_subject_does_not_stop_the_mail():
     """4,300자리가 넘는 숫자는 int()가 오류를 내 그 메일이 5분마다 실패한다."""
     assert split_todo("할 일: 회신\n기한: 없음", "9" * 5000)[1] == "회신"
+    assert split_todo("할 일: 90원 결제\n기한: 없음", "주문번호 12345678901234567890")[1] is None, "긴 번호의 일부를 금액으로 보지 않는다"
 
 
 def test_due_line_inside_the_summary_stays():
@@ -336,8 +345,9 @@ def test_who_may_get_files(monkeypatch):
     monkeypatch.setattr(learning_store, "get_email_event", lambda mid: record)
     assert main._may_get_files("U1", "D1", "team@x", "m") and main._may_get_files("U7", "C9", "team@x", "m"), "담당자, 담당 채널"
     assert not main._may_get_files("U2", "D2", "team@x", "m") and not main._may_get_files("U1", "D1", "other@x", "m")
-    record["manually_triggered"] = True
+    record["manual_targets"] = ["U2"]
     assert main._may_get_files("U2", "D2", "team@x", "m"), "관리자가 직접 보내 준 메일은 받은 사람이 꺼낼 수 있다"
+    assert not main._may_get_files("U3", "D3", "team@x", "m"), "다른 사람에게 보내 준 것으로 전 담당자가 꺼낼 수는 없다"
 
 
 def test_too_many_requests_are_asked_to_come_back(sender):
@@ -428,3 +438,4 @@ def test_todo_and_files_survive_in_the_record(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(world.main, "_check_internal_auth", lambda: None)
     world.main.app.test_client().post("/trigger-notification", json={"email_id": event.message_id, "target_ids": ["U9"], "learn": False})
     assert cards == [("견적서 회신", ["a.pdf"])]
+    assert world.main._may_get_files("U9", "D9", "nobody@x", event.message_id) and not world.main._may_get_files("U8", "D8", "nobody@x", event.message_id)

@@ -39,7 +39,8 @@
 | `app/core/business_mail.py` | 제목으로 '꼭 와야 할 업무 메일'(인증번호·계산서·견적서·실패 안내 등)을 알아보는 규칙 |
 | `app/core/router.py` | 이메일 → Slack 대상 라우팅 결정 |
 | `app/services/gmail_service.py` | Gmail API 클라이언트 (도메인 위임) |
-| `app/services/slack_service.py` | Slack Bot 메시지 전송 |
+| `app/services/slack_service.py` | Slack Bot 메시지 전송 (카드 순서: 제목 → 보낸/받는 사람 → 첨부파일 → 할 일 → AI 요약 → 버튼) |
+| `app/services/attachment_service.py` | 카드의 [첨부 받기] — 메일 첨부를 꺼내 그 카드의 댓글로 올림 (Slack 봇에 `files:write` 권한이 있을 때만 버튼이 나옴) |
 | `app/services/bundle_service.py` | 새벽(자정~9시 30분) 알림과 앱 심사 진행 소식을 쌓아 매일 오전 9시 30분(KST, `BUNDLE_TIME_KST`)에 사람별 한 통으로 전송 (`bundle_queue`) |
 | `app/services/ops_monitor.py` | 멈춤·한도 초과·메일함 읽기 실패를 운영자에게 DM (`system_control/ops_alerts`, `mailbox_health`) |
 | `app/services/llm_service.py` | Bedrock / Token-Watcher LLM 호출 |
@@ -74,6 +75,8 @@ Cloud Scheduler (5분) → POST /run-batch
 
 > **AI 비용 절감**: 중요도 판단(AI)은 본문 없이 수행하고, 알림 대상(NOTIFY)으로 확정된 메일만 본문으로 요약한다.
 > **업무 메일 살리기**: 규칙 순서는 차단 도메인 → 차단 키워드 → 허용 도메인 → 무조건 알림 키워드 → 인증번호 → 발신 전용 주소의 업무 종류. 종류를 더하거나 뺄 때는 한 달 기록에 대입해 알림 증가량을 먼저 잰다.
+> **할 일 한 줄**: 요약할 때 AI가 함께 뽑고 `text_utils.split_todo()`가 거른다. 못 찾으면 줄 자체를 빼고 "할 일 없음"이라고 단정하지 않는다. 기한은 메일에 '까지·마감·by' 등과 함께 적힌 날짜만, 자동이체 청구서에는 '결제하기'를 싣지 않는다(이중 결제). 지시문이나 거름 규칙을 바꾸면 실제 메일 100통 이상으로 전후를 비교한다.
+> **첨부 받기**: 지금 그 메일함 알림을 받는 사람이나 관리자가 [알림 전송]한 메일만 꺼내 준다(`main._may_get_files`). Cloud Run은 요청 중에만 CPU를 주므로 버튼 처리에서 직접 보내지 않고 `/send-attachments`를 스스로 호출한다.
 > **앱 심사 메일**: 낮에는 거절·심사팀 메시지·앱 파일 문제·출시 승인 대기는 바로, 진행 소식만 묶는다(새벽에는 모두 아침 한 통). 낮에 묶는 것은 `business_mail.py`의 아는 문구뿐이고 처음 보는 문구는 AI가 판단한다.
 > **새벽 알림**: 자정~오전 9시 30분에 오거나 처리되는 알림은 기다렸다가 9시 30분에 한 통으로 간다. 이 메시지에는 이모지를 넣지 않고 시간은 "00시부터 09시 30분까지"로 적는다(사용자 지정). 바로 가는 것은 `business_mail.urgent_kind()`가 제목으로 알아본 보안 경고·결제 문제·인증번호·긴급뿐이다. 관리자의 [알림 전송]과 운영자 안내는 새벽에도 바로 간다. 시험에서는 `BundleService._now`로 시각을 고정한다.
 > **두 번 보내기 방지**: Slack 전송은 반드시 `main.deliver_once()`(또는 같은 claim 순서)를 거친다. 전송한 뒤에만 기록하면 배치가 겹칠 때 두 번 간다.

@@ -316,6 +316,7 @@ def trigger_notification():
         if delivered or already:
             # 3. DB 업데이트 (reason 포함). 이미 보낸 뒤라 여기서 실패해도 '전송 실패'로 알리지 않는다.
             try:
+                from google.cloud import firestore
                 from app.services.learning_store import _get_firestore_client, COLLECTION_EMAIL_EVENTS, email_event_doc_id
                 db = _get_firestore_client()
                 if db:
@@ -323,6 +324,7 @@ def trigger_notification():
                         "final_category": "notify",
                         "reason": "관리자가 수동으로 알림 전송 및 학습 처리함",
                         "manually_triggered": True,
+                        "manual_targets": firestore.ArrayUnion(target_ids),  # [첨부 받기]를 누를 수 있는 사람 확인용
                         "sent_at_once": True,
                         "triggered_at": datetime.utcnow()
                     })
@@ -654,7 +656,8 @@ def _may_get_files(user_id: str, channel: str, owner: str, message_id: str) -> b
     if receivers & {user_id, channel}:
         return True
     from app.services.learning_store import get_email_event
-    return bool((get_email_event(message_id) or {}).get("manually_triggered"))  # 관리자가 [알림 전송]으로 직접 보내 준 메일
+    sent_by_admin = (get_email_event(message_id) or {}).get("manual_targets") or []  # 관리자가 [알림 전송]으로 직접 보내 준 사람
+    return user_id in sent_by_admin or channel in sent_by_admin
 
 
 def _hand_over_attachments(job: dict, host: str) -> None:

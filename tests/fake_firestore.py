@@ -4,6 +4,7 @@ import itertools
 import threading
 
 from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound, ServiceUnavailable
+from google.cloud.firestore import ArrayUnion
 
 
 class _Snap:
@@ -55,7 +56,10 @@ class _Ref:
                     raise NotFound("missing")
                 if option is not None and row[1] != option:
                     raise FailedPrecondition("changed")
-            self._write("update", {**(row[0] if row else {}), **data}, check)
+            old = row[0] if row else {}
+            data = {k: [*(old.get(k) or []), *(x for x in v.values if x not in (old.get(k) or []))] if isinstance(v, ArrayUnion) else v
+                    for k, v in data.items()}
+            self._write("update", {**old, **data}, check)
 
     def delete(self, option=None):
         def check(row):
