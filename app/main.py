@@ -602,9 +602,10 @@ def process_single_event(event) -> ProcessedResult:
         final_targets = [t for t in final_targets if t not in later]
         if not final_targets: return ProcessedResult(event=event, analysis=analysis, targets=later, notification_sent=False)
     
-    # 같은 제목은 10분에 한 번만 보내되, 인증번호는 다시 요청한 새 번호가 늦지 않도록 예외로 둔다
+    # 같은 제목은 10분에 한 번만 보내되, 인증번호는 다시 요청한 새 번호가 늦지 않도록 예외로 둔다.
+    # 반송도 예외다 — 구글 반송은 제목이 늘 같아서, 여러 명에게 보낸 것이 함께 돌아오면 뒤의 것이 한참 늦어진다
     # (같은 메일이 두 번 가는 것은 is_processed가 메일 번호로 막는다)
-    allow_repeat = is_verification_code(event.subject)
+    allow_repeat = is_verification_code(event.subject) or event.bounced
     new_targets = [
         t for t in final_targets
         if not state_store.is_processed(event.message_id, t.target_id)

@@ -5,7 +5,7 @@ classifier.py - 이메일 중요도 분류 파이프라인
   Step 0-1: 규칙 기반 필터 (_apply_rules)
     - 블랙리스트 도메인 → 즉시 SILENT
     - 차단 키워드 → 즉시 SILENT ('광고'는 '(광고)' 표시가 있을 때만)
-    - 화이트리스트 도메인 / 무조건 알림 키워드 / 인증번호 → 즉시 NOTIFY (AI 요약은 별도 호출)
+    - 반송 메일(보낸 메일이 전달되지 않음) / 화이트리스트 도메인 / 무조건 알림 키워드 / 인증번호 → 즉시 NOTIFY (AI 요약은 별도 호출)
     - 발신 전용(no-reply) 주소 → 견적서·계산서 같은 업무 종류는 NOTIFY, 애매하면 AI 판단, 나머지 SILENT
       (종류 목록: app/core/business_mail.py)
     - 앱 심사(애플) 메일 → 문제·할 일은 즉시 NOTIFY(새벽이면 아침에), 진행 소식은 bundle 표시(아침에 모아서 알림, AI 호출 없음)
@@ -166,6 +166,10 @@ class Classifier:
         if matched_keyword:
             return AnalysisResult(score=0.0, category=ImportanceCategory.SILENT, reason=f"광고/스팸 키워드 포함 ({matched_keyword})", source=AnalysisSource.RULE)
             
+        # 반송 메일 → NOTIFY. 내가 보낸 메일이 상대에게 가지 않았다는 소식이라 놓치면 안 된다
+        if event.bounced and not business_mail.is_ad_labeled(subject):
+            return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason="반송 메일 (보낸 메일이 전달되지 않음)", source=AnalysisSource.RULE)
+
         # 2. Whitelist -> NOTIFY (공식 파트너사 등은 유지, no-reply보다 우선)
         if any(d in sender for d in config["whitelist_domains"]):
             return AnalysisResult(score=1.0, category=ImportanceCategory.NOTIFY, reason=f"공식 발신처 (화이트리스트: {sender})", source=AnalysisSource.RULE)

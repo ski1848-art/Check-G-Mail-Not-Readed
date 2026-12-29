@@ -214,6 +214,8 @@ class GmailService:
 
             body_text = self._extract_body_text(message.get('payload', {}))
 
+            bounced = self._is_bounce(message.get('payload', {}))
+
             raw_data = {'gmail_id': message['id'], 'snippet': message.get('snippet', '')}
             if body_text:
                 raw_data['body_text'] = body_text
@@ -221,10 +223,33 @@ class GmailService:
             return GmailEvent(
                 timestamp=timestamp, message_id=message_id, subject=subject, sender=sender,
                 owner=owner_email, event_type='UNREAD',
-                attachments=self._attachment_names(message.get('payload', {})),
-                raw_data=raw_data
+                # 반송 메일에 딸린 것은 아이콘·진단 기록·내가 보냈던 파일뿐이라 첨부로 보여 주지 않는다
+                attachments=[] if bounced else self._attachment_names(message.get('payload', {})),
+                bounced=bounced, raw_data=raw_data
             )
         except Exception: return None
+
+    @classmethod
+    def _is_bounce(cls, payload: dict) -> bool:
+        """우리가 보낸 메일이 전달되지 못해 되돌아온 메일인지.
+
+        제목은 서버와 언어마다 다르다("배달되지 않음: …", "Undeliverable: …", "Returned mail: …"). 그래서 반송 메일의
+        표준 형식(RFC 3464)에 적힌 결과를 본다. 아직 다시 보내는 중(delayed)이거나 잘 도착했다는 알림(delivered)은 반송이 아니다.
+        """
+        try:
+            mime = payload.get('mimeType', '').lower()
+            if mime != 'multipart/report':
+                # 전자서명·안내 문구를 붙이느라 한 번 더 감싼 것은 안을 본다 (첨부된 다른 메일의 안은 보지 않는다)
+                return mime.startswith('multipart/') and any(cls._is_bounce(p) for p in payload.get('parts') or [])
+            for part in payload.get('parts') or []:
+                if part.get('mimeType', '').lower() in ('message/delivery-status', 'message/global-delivery-status'):
+                    for p in [part, *(part.get('parts') or [])]:
+                        data = (p.get('body') or {}).get('data')
+                        if data and re.search(r'^Action:\s*failed\b', cls._decode_base64(data), re.IGNORECASE | re.MULTILINE):
+                            return True
+        except Exception as e:  # 형식이 깨진 메일이라고 알림까지 빠지면 안 된다 — 다른 메일처럼 판단한다
+            logger.error(f"Could not read the delivery report: {type(e).__name__}: {e}")
+        return False
 
     @classmethod
     def _attachment_names(cls, payload: dict) -> List[str]:

@@ -35,6 +35,7 @@ class GmailEvent(BaseModel):
     owner: str = Field(..., description="Mailbox owner email (the user who received/sent)")
     event_type: str = Field(..., description="VIEW, RECEIVE, SEND etc.")
     attachments: List[str] = Field(default_factory=list, description="첨부파일 이름 (본문에 박힌 그림 제외)")
+    bounced: bool = Field(default=False, description="우리가 보낸 메일이 전달되지 못해 되돌아온 메일(반송)인지")
     
     # Metadata for raw event
     raw_data: dict = Field(default_factory=dict, exclude=True)
